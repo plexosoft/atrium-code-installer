@@ -377,20 +377,31 @@ run_application_installer() {
     local installer_args=()
     [[ "$WITH_CLOUDFLARE" == true ]] && installer_args+=(--with-cloudflare)
 
+    [[ -r /dev/tty ]] ||
+        fail "An interactive terminal is required to configure Atrium Code."
+
     unset GH_TOKEN || true
 
     log "Starting the Atrium Code application installer."
+
     if [[ "$DOCKER_GROUP_ACTIVE" -eq 1 ]]; then
-        (cd "$DESTINATION" && ./scripts/install.sh "${installer_args[@]}")
+        (
+            cd "$DESTINATION"
+            ./scripts/install.sh "${installer_args[@]}"
+        ) </dev/tty
     else
         local quoted_destination quoted_args=""
         printf -v quoted_destination '%q' "$DESTINATION"
+
         local arg
         for arg in "${installer_args[@]}"; do
             printf -v arg '%q' "$arg"
             quoted_args+=" ${arg}"
         done
-        sg docker -c "cd ${quoted_destination} && exec ./scripts/install.sh${quoted_args}"
+
+        sg docker -c \
+            "cd ${quoted_destination} && exec ./scripts/install.sh${quoted_args}" \
+            </dev/tty
     fi
 }
 
