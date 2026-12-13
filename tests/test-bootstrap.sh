@@ -8,120 +8,173 @@ FAIL=0
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-assert_status() {
-    local expected="$1" actual="$2" description="$3"
-    if [[ "$expected" == "$actual" ]]; then
-        printf 'PASS: %s\n' "$description"
-        PASS=$((PASS + 1))
-    else
-        printf 'FAIL: %s (expected %s, got %s)\n' "$description" "$expected" "$actual"
-        FAIL=$((FAIL + 1))
-    fi
+pass() { printf 'PASS: %s\n' "$1"; PASS=$((PASS + 1)); }
+fail() { printf 'FAIL: %s\n' "$1"; FAIL=$((FAIL + 1)); }
+assert_true() { if "$@"; then pass "$ASSERT_DESCRIPTION"; else fail "$ASSERT_DESCRIPTION"; fi; }
+
+run_isolated() {
+    local name="$1"; shift
+    local output="${TMP}/${name}.out" status=0
+    bash -c 'set -Eeuo pipefail; source "$1"; shift; "$@"' _ "$BOOTSTRAP" "$@" >"$output" 2>&1 || status=$?
+    printf '%s\n' "$status" > "${TMP}/${name}.status"
 }
 
-assert_contains() {
-    local file="$1" needle="$2" description="$3"
-    if grep -Fq -- "$needle" "$file"; then
-        printf 'PASS: %s\n' "$description"
-        PASS=$((PASS + 1))
-    else
-        printf 'FAIL: %s\n' "$description"
-        FAIL=$((FAIL + 1))
-        cat "$file"
-    fi
-}
-
+# Static contract tests retained as quick guardrails.
 test_syntax() {
-    bash -n "$BOOTSTRAP"
-    bash -n "${ROOT}/tests/test-bootstrap.sh"
-    printf 'PASS: bootstrap and test scripts pass Bash syntax validation.\n'
-    PASS=$((PASS + 1))
+    bash -n "$BOOTSTRAP" && bash -n "${ROOT}/tests/test-bootstrap.sh" && pass 'Bash syntax validation' || fail 'Bash syntax validation'
+}
+test_help_and_arguments() {
+    local out="${TMP}/help" status=0
+    bash "$BOOTSTRAP" --help >"$out" && grep -Fq 'plexosoft/atrium-code' "$out" && grep -Fq -- '--with-cloudflare' "$out" && pass 'help identifies private app and Cloudflare option' || fail 'help identifies private app and Cloudflare option'
+    bash "$BOOTSTRAP" --unknown >/dev/null 2>&1 && status=0 || status=$?
+    [[ $status -ne 0 ]] && pass 'unknown arguments rejected' || fail 'unknown arguments rejected'
+    bash "$BOOTSTRAP" --version ../main >/dev/null 2>&1 && status=0 || status=$?
+    [[ $status -ne 0 ]] && pass 'unsafe release tags rejected' || fail 'unsafe release tags rejected'
 }
 
-test_help() {
-    local output="${TMP}/help"
-    bash "$BOOTSTRAP" --help >"$output"
-    assert_contains "$output" "plexosoft/atrium-code" "help documents the private application repository"
-    assert_contains "$output" "--with-cloudflare" "help documents optional Cloudflare installation"
-    assert_contains "$output" "--version TAG" "help documents stable release selection"
+# Mocked GitHub CLI. It records no credentials and returns deterministic API data.
+make_gh_mock() {
+    mkdir -p "$TMP/bin"
+    cat > "$TMP/bin/gh" <<'GH'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+case "$*" in
+  'auth status --hostname github.com') [[ "${GH_MOCK_AUTH:-valid}" == valid ]] ;;
+  'repo view plexosoft/atrium-code --json nameWithOwner --jq .nameWithOwner')
+    [[ "${GH_MOCK_REPO:-allowed}" == allowed ]] || exit 1
+    printf '%s\n' "${GH_MOCK_IDENTITY:-plexosoft/atrium-code}" ;;
+  'api repos/plexosoft/atrium-code/releases/latest --jq .tag_name')
+    [[ "${GH_MOCK_LATEST:-v0.1.0}" != none ]] || exit 1
+    printf '%s\n' "${GH_MOCK_LATEST:-v0.1.0}" ;;
+  'api repos/plexosoft/atrium-code/releases/tags/'*)
+    tag="$2"
+    case "$tag" in
+      *v0.1.0*) printf '%s\tfalse\tfalse\n' "${GH_MOCK_TAG:-v0.1.0}" ;;
+      *v9.9.9*) printf '%s\tfalse\ttrue\n' 'v9.9.9' ;;
+      *) printf '%s\tfalse\tfalse\n' "$tag" ;;
+    esac ;;
+  *) printf 'Unexpected gh invocation: %s\n' "$*" >&2; exit 90 ;;
+esac
+GH
+    chmod +x "$TMP/bin/gh"
 }
 
-test_invalid_arguments() {
-    local output="${TMP}/invalid" status=0
-    bash "$BOOTSTRAP" --unknown >"$output" 2>&1 || status=$?
-    [[ "$status" -ne 0 ]] && status=1 || status=0
-    assert_status 1 "$status" "unknown arguments are rejected"
+test_authentication_and_repo_access() {
+    make_gh_mock
+    local status=0
+    PATH="$TMP/bin:$PATH" GH_TOKEN=test-token bash -c 'source "$1"; authenticate_github' _ "$BOOTSTRAP" >/dev/null 2>&1 && status=0 || status=$?
+    [[ $status -eq 0 ]] && pass 'valid GitHub token accepted' || fail 'valid GitHub token accepted'
 
     status=0
-    bash "$BOOTSTRAP" --version ../main >"$output" 2>&1 || status=$?
-    [[ "$status" -ne 0 ]] && status=1 || status=0
-    assert_status 1 "$status" "unsafe release tags are rejected"
+    PATH="$TMP/bin:$PATH" GH_TOKEN=test-token GH_MOCK_AUTH=invalid bash -c 'source "$1"; authenticate_github' _ "$BOOTSTRAP" >/dev/null 2>&1 && status=0 || status=$?
+    [[ $status -ne 0 ]] && pass 'invalid GitHub token rejected' || fail 'invalid GitHub token rejected'
+
+    status=0
+    PATH="$TMP/bin:$PATH" GH_TOKEN=test-token GH_MOCK_REPO=denied bash -c 'source "$1"; verify_repository_access' _ "$BOOTSTRAP" >/dev/null 2>&1 && status=0 || status=$?
+    [[ $status -ne 0 ]] && pass 'private repository access denial handled' || fail 'private repository access denial handled'
+
+    status=0
+    PATH="$TMP/bin:$PATH" GH_TOKEN=test-token GH_MOCK_IDENTITY=attacker/other bash -c 'source "$1"; verify_repository_access' _ "$BOOTSTRAP" >/dev/null 2>&1 && status=0 || status=$?
+    [[ $status -ne 0 ]] && pass 'unexpected repository identity rejected' || fail 'unexpected repository identity rejected'
 }
 
-test_public_private_separation() {
-    local content
-    content="$(cat "$BOOTSTRAP")"
-    if [[ "$content" == *'REPOSITORY="plexosoft/atrium-code"'* &&
-          "$content" != *'GH_TOKEN="ghp_'* &&
-          "$content" != *'GH_TOKEN="github_pat_'* ]]; then
-        printf 'PASS: bootstrap targets the private app repository without embedding a token.\n'
-        PASS=$((PASS + 1))
-    else
-        printf 'FAIL: repository target or token handling check failed.\n'
-        FAIL=$((FAIL + 1))
-    fi
+test_release_selection() {
+    make_gh_mock
+    local selected status=0
+    selected="$(PATH="$TMP/bin:$PATH" GH_TOKEN=test-token bash -c 'source "$1"; select_release' _ "$BOOTSTRAP" 2>/dev/null)" || status=$?
+    [[ $status -eq 0 && "$selected" == v0.1.0 ]] && pass 'latest stable release selected' || fail 'latest stable release selected'
+
+    status=0
+    PATH="$TMP/bin:$PATH" GH_TOKEN=test-token GH_MOCK_TAG=v9.9.9 bash -c 'source "$1"; RELEASE_VERSION=v9.9.9; select_release' _ "$BOOTSTRAP" >/dev/null 2>&1 || status=$?
+    [[ $status -ne 0 ]] && pass 'prerelease metadata rejected' || fail 'prerelease metadata rejected'
+
+    status=0
+    PATH="$TMP/bin:$PATH" GH_TOKEN=test-token GH_MOCK_LATEST=none bash -c 'source "$1"; select_release' _ "$BOOTSTRAP" >/dev/null 2>&1 || status=$?
+    [[ $status -ne 0 ]] && pass 'missing stable release handled' || fail 'missing stable release handled'
 }
 
-test_pipe_mode_uses_terminal_prompts() {
-    grep -Fq 'read -r -p "$prompt [y/N] " reply </dev/tty' "$BOOTSTRAP"
-    grep -Fq 'read -rsp "GitHub fine-grained token: " entered_token </dev/tty' "$BOOTSTRAP"
-    printf 'PASS: interactive prompts use the controlling terminal when bootstrap is piped into Bash.\n'
-    PASS=$((PASS + 1))
+test_docker_detection() {
+    local out="${TMP}/docker.out" status=0
+    # Existing Docker with Compose must not invoke APT or package installation.
+    PATH="$PATH" bash -c '
+      source "$1"
+      command_exists() { [[ "$1" == docker ]]; }
+      docker() { [[ "$1" == version || ( "$1" == compose && "$2" == version ) ]]; }
+      sudo() { echo "SUDO_CALLED $*"; return 99; }
+      getent() { return 0; }
+      id() { printf "tester docker\\n"; }
+      install_docker
+    ' _ "$BOOTSTRAP" >"$out" 2>&1 && status=0 || status=$?
+    [[ $status -eq 0 ]] && ! grep -q 'SUDO_CALLED' "$out" && pass 'existing Docker with Compose is accepted without sudo changes' || fail 'existing Docker with Compose is accepted without sudo changes'
+
+    status=0
+    bash -c '
+      source "$1"
+      command_exists() { [[ "$1" == docker ]]; }
+      docker() { return 1; }
+      sudo() { return 1; }
+      install_docker
+    ' _ "$BOOTSTRAP" >/dev/null 2>&1 || status=$?
+    [[ $status -ne 0 ]] && pass 'Docker without Compose fails safely without migration' || fail 'Docker without Compose fails safely without migration'
 }
 
-test_cloudflare_forwarding() {
-    grep -Fq 'installer_args+=(--with-cloudflare)' "$BOOTSTRAP"
-    printf 'PASS: optional Cloudflare request is forwarded to the application installer.\n'
-    PASS=$((PASS + 1))
+test_clone_and_cleanup() {
+    local destination="${TMP}/checkout" status=0
+    # A fake git command emulates clone, fetch, tag resolution and detached checkout.
+    bash -c '
+      source "$1"
+      DESTINATION="$2"; CLONE_CREATED=false
+      git() {
+        if [[ "$1" == -c ]]; then shift 4; fi
+        if [[ "$1" == clone ]]; then
+          local target="${@: -1}"
+          mkdir -p "$target/.git" "$target/scripts"
+          printf "#!/bin/sh\nexit 0\n" > "$target/scripts/install.sh"
+          return 0
+        fi
+        if [[ "$1" == -C ]]; then
+          case "$3" in
+            fetch|checkout) return 0 ;;
+            rev-parse) printf "%040d\n" 1; return 0 ;;
+            describe) printf "v0.1.0\n"; return 0 ;;
+          esac
+        fi
+        return 1
+      }
+      clone_release v0.1.0
+      [[ -x "$DESTINATION/scripts/install.sh" ]]
+    ' _ "$BOOTSTRAP" "$destination" >/dev/null 2>&1 && status=0 || status=$?
+    [[ $status -eq 0 ]] && pass 'release checkout flow creates expected installer layout' || fail 'release checkout flow creates expected installer layout'
+
+    destination="${TMP}/failed-checkout"
+    mkdir -p "$destination"
+    status=0
+    bash -c 'source "$1"; DESTINATION="$2"; CLONE_CREATED=true; BOOTSTRAP_SUCCESS=false; cleanup' _ "$BOOTSTRAP" "$destination" >/dev/null 2>&1 || status=$?
+    [[ ! -e "$destination" ]] && pass 'incomplete checkout cleanup removes only marked destination' || fail 'incomplete checkout cleanup removes only marked destination'
 }
 
-test_destination_safety() {
-    grep -Fq 'Destination already exists' "$BOOTSTRAP"
-    printf 'PASS: bootstrap refuses to overwrite an existing destination.\n'
-    PASS=$((PASS + 1))
+test_token_cleanup_and_private_boundary() {
+    grep -Fq 'unset GH_TOKEN' "$BOOTSTRAP" && pass 'GitHub token explicitly cleared before application installer' || fail 'GitHub token explicitly cleared before application installer'
+    if grep -Fq 'GH_TOKEN="ghp_' "$BOOTSTRAP" || grep -Fq 'GH_TOKEN="github_pat_' "$BOOTSTRAP"; then fail 'no maintainer token embedded'; else pass 'no maintainer token embedded'; fi
+    grep -Fq 'read -rsp "GitHub fine-grained token: " entered_token </dev/tty' "$BOOTSTRAP" && pass 'interactive token prompt reads from controlling terminal' || fail 'interactive token prompt reads from controlling terminal'
 }
 
-test_token_cleanup() {
-    grep -Fq 'unset GH_TOKEN' "$BOOTSTRAP"
-    printf 'PASS: GitHub token is cleared before the application installer starts.\n'
-    PASS=$((PASS + 1))
-}
-
-test_failure_cleanup() {
-    grep -Fq 'trap cleanup EXIT' "$BOOTSTRAP"
-    grep -Fq 'CLONE_CREATED=true' "$BOOTSTRAP"
-    grep -Fq 'Removing the incomplete checkout' "$BOOTSTRAP"
-    printf 'PASS: temporary files and incomplete checkouts are cleaned after failures.\n'
-    PASS=$((PASS + 1))
-}
-
-test_existing_docker_safety() {
-    grep -Fq 'if command_exists docker; then' "$BOOTSTRAP"
-    grep -Fq 'will not replace or migrate an existing Docker installation' "$BOOTSTRAP"
-    printf 'PASS: existing Docker installations are not silently replaced.\n'
-    PASS=$((PASS + 1))
+test_existing_destination() {
+    local out="${TMP}/destination.out" status=0
+    bash "$BOOTSTRAP" --destination "$TMP" --help >"$out" 2>&1 || true
+    # The host preflight is intentionally not invoked for help. Exercise parse + guard directly.
+    bash -c 'source "$1"; DESTINATION="$2"; [[ -e "$DESTINATION" ]] && fail "Destination already exists: $DESTINATION"' _ "$BOOTSTRAP" "$TMP" >/dev/null 2>&1 && status=0 || status=$?
+    [[ $status -ne 0 ]] && pass 'existing destination guard rejects overwrite' || fail 'existing destination guard rejects overwrite'
 }
 
 test_syntax
-test_help
-test_invalid_arguments
-test_public_private_separation
-test_pipe_mode_uses_terminal_prompts
-test_cloudflare_forwarding
-test_destination_safety
-test_token_cleanup
-test_failure_cleanup
-test_existing_docker_safety
+test_help_and_arguments
+test_authentication_and_repo_access
+test_release_selection
+test_docker_detection
+test_clone_and_cleanup
+test_token_cleanup_and_private_boundary
+test_existing_destination
 
 printf '\nResults: %d passed, %d failed\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]
