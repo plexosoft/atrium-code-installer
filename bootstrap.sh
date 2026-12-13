@@ -17,6 +17,22 @@ DESTINATION="${ATRIUM_CODE_DESTINATION:-${HOME}/atrium-code}"
 WITH_CLOUDFLARE=false
 DOCKER_GROUP_ACTIVE=0
 GH_TOKEN_WAS_SUPPLIED=false
+BOOTSTRAP_TMP=""
+CLONE_CREATED=false
+BOOTSTRAP_SUCCESS=false
+
+cleanup() {
+    local status=$?
+    if [[ -n "$BOOTSTRAP_TMP" && -d "$BOOTSTRAP_TMP" ]]; then
+        rm -rf -- "$BOOTSTRAP_TMP"
+    fi
+    if [[ "$CLONE_CREATED" == true && "$BOOTSTRAP_SUCCESS" != true && -n "$DESTINATION" ]]; then
+        warn "Bootstrap did not complete. Removing the incomplete checkout at ${DESTINATION}."
+        rm -rf -- "$DESTINATION"
+    fi
+    return "$status"
+}
+trap cleanup EXIT
 
 log() { printf '[Atrium Code bootstrap] %s\n' "$*"; }
 warn() { printf '[Atrium Code bootstrap] WARNING: %s\n' "$*" >&2; }
@@ -172,6 +188,7 @@ install_github_cli() {
 
     local tmp keyring_tmp arch
     tmp="$(mktemp -d)"
+    BOOTSTRAP_TMP="$tmp"
     keyring_tmp="${tmp}/githubcli-archive-keyring.gpg"
     curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
         "$GH_KEYRING_URL" --output "$keyring_tmp" ||
@@ -189,7 +206,8 @@ install_github_cli() {
     sudo chmod 0644 /etc/apt/sources.list.d/github-cli.list
     sudo apt-get update
     sudo apt-get install -y gh
-    rm -rf "$tmp"
+    rm -rf -- "$tmp"
+    BOOTSTRAP_TMP=""
     command_exists gh || fail "GitHub CLI installation did not provide the gh command."
     log "Installed $(gh --version | head -n 1)."
 }
@@ -249,8 +267,12 @@ select_release() {
 }
 
 install_docker() {
-    if command_exists docker && docker compose version >/dev/null 2>&1; then
-        log "Docker Engine and Compose are already installed."
+    if command_exists docker; then
+        if docker compose version >/dev/null 2>&1 || sudo docker compose version >/dev/null 2>&1; then
+            log "Docker CLI and Compose are already installed."
+        else
+            fail "Docker is already installed, but the Compose plugin is unavailable. The bootstrap will not replace or migrate an existing Docker installation. Install the Docker Compose plugin for your existing Docker distribution, then rerun this installer."
+        fi
     else
         local conflicts=() package
         for package in docker.io docker-compose docker-compose-v2 docker-doc podman-docker containerd runc; do
@@ -271,6 +293,7 @@ install_docker() {
         confirm "Install Docker Engine and Docker Compose?" || fail "Installation cancelled."
 
         tmp="$(mktemp -d)"
+        BOOTSTRAP_TMP="$tmp"
         curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
             "https://download.docker.com/linux/${distro_repo}/gpg" --output "${tmp}/docker.asc" ||
             fail "Could not download Docker's official signing key."
@@ -288,7 +311,8 @@ install_docker() {
             fail "Docker has no installable package candidate for ${OS_ID}/${codename}/${arch}."
         sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
         sudo systemctl enable --now docker
-        rm -rf "$tmp"
+        rm -rf -- "$tmp"
+        BOOTSTRAP_TMP=""
     fi
 
     getent group docker >/dev/null || sudo groupadd docker
@@ -315,8 +339,11 @@ install_docker() {
 clone_release() {
     local tag="$1"
     mkdir -p "$(dirname "$DESTINATION")"
+    [[ ! -e "$DESTINATION" && ! -L "$DESTINATION" ]] ||
+        fail "Destination appeared during installation: $DESTINATION. Refusing to overwrite it."
     log "Downloading private release ${tag} over authenticated HTTPS..."
 
+    CLONE_CREATED=true
     git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
         clone --no-checkout "https://github.com/${REPOSITORY}.git" "$DESTINATION" ||
         fail "Could not clone the private Atrium Code repository."
@@ -396,6 +423,7 @@ main() {
         [[ "$WITH_CLOUDFLARE" == false ]] ||
             log "Cloudflare was requested but not installed because application installation was skipped."
     fi
+    BOOTSTRAP_SUCCESS=true
 }
 
 main "$@"

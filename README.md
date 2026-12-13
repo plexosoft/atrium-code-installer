@@ -72,8 +72,11 @@ Cloudflare installation requires a supported systemd host and is performed by th
 6. Installs Docker Engine and Compose only when missing, after confirmation.
 7. Refuses to remove conflicting Docker packages or overwrite an existing destination.
 8. Clones over HTTPS, fetches the exact release tag, checks out its commit detached, and verifies the checked-out tag.
-9. Clears the GitHub token from the process environment before launching the application installer.
-10. Runs `scripts/install.sh`, optionally passing `--with-cloudflare`.
+9. Removes temporary keyring files and cleans up an incomplete checkout if bootstrap fails.
+10. Clears the GitHub token from the process environment before launching the application installer.
+11. Runs `scripts/install.sh`, optionally passing `--with-cloudflare`.
+
+If Docker is already present, the bootstrap checks for the Compose plugin without replacing the existing Docker distribution. If Docker exists but Compose is missing, it stops and asks the administrator to resolve that installation rather than attempting an automatic migration.
 
 Docker group membership grants root-equivalent control of the host. The bootstrap explains this and requests confirmation before adding the current user to that group.
 
@@ -87,6 +90,8 @@ The bootstrap validates the release metadata and checks that the fetched Git tag
 bash -n bootstrap.sh tests/test-bootstrap.sh
 bash tests/test-bootstrap.sh
 ```
+
+The current suite contains 13 checks covering argument validation, terminal prompts, private repository separation, token cleanup, failure cleanup, and protection of existing Docker installations. These are static and shell-level checks, not a full end-to-end installation on a clean server.
 
 ## Security
 

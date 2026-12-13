@@ -75,7 +75,7 @@ test_public_private_separation() {
 test_pipe_mode_uses_terminal_prompts() {
     grep -Fq 'read -r -p "$prompt [y/N] " reply </dev/tty' "$BOOTSTRAP"
     grep -Fq 'read -rsp "GitHub fine-grained token: " entered_token </dev/tty' "$BOOTSTRAP"
-    printf 'PASS: interactive prompts use the controlling terminal when bootstrap is piped into Bash.\\n'
+    printf 'PASS: interactive prompts use the controlling terminal when bootstrap is piped into Bash.\n'
     PASS=$((PASS + 1))
 }
 
@@ -97,6 +97,21 @@ test_token_cleanup() {
     PASS=$((PASS + 1))
 }
 
+test_failure_cleanup() {
+    grep -Fq 'trap cleanup EXIT' "$BOOTSTRAP"
+    grep -Fq 'CLONE_CREATED=true' "$BOOTSTRAP"
+    grep -Fq 'Removing the incomplete checkout' "$BOOTSTRAP"
+    printf 'PASS: temporary files and incomplete checkouts are cleaned after failures.\n'
+    PASS=$((PASS + 1))
+}
+
+test_existing_docker_safety() {
+    grep -Fq 'if command_exists docker; then' "$BOOTSTRAP"
+    grep -Fq 'will not replace or migrate an existing Docker installation' "$BOOTSTRAP"
+    printf 'PASS: existing Docker installations are not silently replaced.\n'
+    PASS=$((PASS + 1))
+}
+
 test_syntax
 test_help
 test_invalid_arguments
@@ -105,6 +120,8 @@ test_pipe_mode_uses_terminal_prompts
 test_cloudflare_forwarding
 test_destination_safety
 test_token_cleanup
+test_failure_cleanup
+test_existing_docker_safety
 
 printf '\nResults: %d passed, %d failed\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]
