@@ -12,6 +12,8 @@ readonly GH_REPO_URL="https://cli.github.com/packages"
 readonly DOCKER_GPG_URL="https://download.docker.com/linux/${OS_ID:-ubuntu}/gpg"
 
 INSTALL_USER="$(id -un)"
+GITHUB_CREDENTIAL_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/atrium-code"
+GITHUB_CREDENTIAL_FILE="${GITHUB_CREDENTIAL_DIR}/github-token"
 RELEASE_VERSION=""
 DESTINATION="${ATRIUM_CODE_DESTINATION:-${HOME}/atrium-code}"
 WITH_CLOUDFLARE=false
@@ -60,7 +62,9 @@ Environment:
                        Alternative installation directory.
 
 The GitHub token needs read-only Contents access to plexosoft/atrium-code.
-The installer never stores the token in the application checkout.
+The installer stores the verified token in the user's private Atrium Code
+configuration directory (mode 0700, token file mode 0600) so upgrades can reuse
+it. It never stores the token in the application checkout or runtime configuration.
 USAGE
 }
 
@@ -242,6 +246,26 @@ verify_repository_access() {
         fail "GitHub returned an unexpected repository identity: ${identity}."
 }
 
+persist_github_auth() {
+    [[ -n "${GH_TOKEN:-}" ]] || fail "Cannot persist an empty GitHub credential."
+    [[ ! -L "$GITHUB_CREDENTIAL_DIR" ]] ||
+        fail "Refusing symbolic-link GitHub credential directory: ${GITHUB_CREDENTIAL_DIR}"
+    mkdir -p -- "$GITHUB_CREDENTIAL_DIR"
+    chmod 700 "$GITHUB_CREDENTIAL_DIR"
+    [[ ! -L "$GITHUB_CREDENTIAL_FILE" ]] ||
+        fail "Refusing symbolic-link GitHub credential file: ${GITHUB_CREDENTIAL_FILE}"
+    local temporary
+    temporary="$(mktemp "${GITHUB_CREDENTIAL_DIR}/.github-token.XXXXXX")"
+    if ! printf '%s' "$GH_TOKEN" > "$temporary"; then
+        rm -f -- "$temporary"
+        fail "Could not write the GitHub credential."
+    fi
+    chmod 600 "$temporary"
+    mv -f -- "$temporary" "$GITHUB_CREDENTIAL_FILE"
+    chmod 700 "$GITHUB_CREDENTIAL_DIR"
+    log "Saved GitHub authorization securely for future Atrium Code upgrades."
+}
+
 select_release() {
     local release_data tag draft prerelease
     if [[ -n "$RELEASE_VERSION" ]]; then
@@ -417,6 +441,7 @@ main() {
     install_github_cli
     authenticate_github
     verify_repository_access
+    persist_github_auth
 
     local release_tag
     release_tag="$(select_release)"

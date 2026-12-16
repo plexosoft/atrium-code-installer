@@ -40,6 +40,9 @@ make_gh_mock() {
 set -Eeuo pipefail
 case "$*" in
   'auth status --hostname github.com') [[ "${GH_MOCK_AUTH:-valid}" == valid ]] ;;
+  'auth login --hostname github.com --with-token')
+    token="$(cat)"
+    [[ -n "${token:-}" ]] ;;
   'repo view plexosoft/atrium-code --json nameWithOwner --jq .nameWithOwner')
     [[ "${GH_MOCK_REPO:-allowed}" == allowed ]] || exit 1
     printf '%s\n' "${GH_MOCK_IDENTITY:-plexosoft/atrium-code}" ;;
@@ -72,6 +75,18 @@ test_authentication_and_repo_access() {
     status=0
     PATH="$TMP/bin:$PATH" GH_TOKEN=test-token GH_MOCK_REPO=denied bash -c 'source "$1"; verify_repository_access' _ "$BOOTSTRAP" >/dev/null 2>&1 && status=0 || status=$?
     [[ $status -ne 0 ]] && pass 'private repository access denial handled' || fail 'private repository access denial handled'
+
+    status=0
+    PATH="$TMP/bin:$PATH" GH_TOKEN=test-token bash -c '
+      source "$1"
+      GITHUB_CREDENTIAL_DIR="$2/credentials"
+      GITHUB_CREDENTIAL_FILE="$GITHUB_CREDENTIAL_DIR/github-token"
+      persist_github_auth
+      [[ "$(cat "$GITHUB_CREDENTIAL_FILE")" == test-token ]]
+      [[ "$(stat -c %a "$GITHUB_CREDENTIAL_DIR")" == 700 ]]
+      [[ "$(stat -c %a "$GITHUB_CREDENTIAL_FILE")" == 600 ]]
+    ' _ "$BOOTSTRAP" "$TMP" >/dev/null 2>&1 && status=0 || status=$?
+    [[ $status -eq 0 ]] && pass 'verified installation token persisted with owner-only permissions' || fail 'verified installation token persisted with owner-only permissions'
 
     status=0
     PATH="$TMP/bin:$PATH" GH_TOKEN=test-token GH_MOCK_IDENTITY=attacker/other bash -c 'source "$1"; verify_repository_access' _ "$BOOTSTRAP" >/dev/null 2>&1 && status=0 || status=$?
@@ -155,6 +170,7 @@ test_clone_and_cleanup() {
 
 test_token_cleanup_and_private_boundary() {
     grep -Fq 'unset GH_TOKEN' "$BOOTSTRAP" && pass 'GitHub token explicitly cleared before application installer' || fail 'GitHub token explicitly cleared before application installer'
+    grep -Fq 'GITHUB_CREDENTIAL_FILE' "$BOOTSTRAP" && pass 'verified token saved outside application checkout' || fail 'verified token saved outside application checkout'
     if grep -Fq 'GH_TOKEN="ghp_' "$BOOTSTRAP" || grep -Fq 'GH_TOKEN="github_pat_' "$BOOTSTRAP"; then fail 'no maintainer token embedded'; else pass 'no maintainer token embedded'; fi
     grep -Fq 'read -rsp "GitHub fine-grained token: " entered_token </dev/tty' "$BOOTSTRAP" && pass 'interactive token prompt reads from controlling terminal' || fail 'interactive token prompt reads from controlling terminal'
 }
