@@ -166,6 +166,17 @@ test_clone_and_cleanup() {
     status=0
     bash -c 'source "$1"; DESTINATION="$2"; CLONE_CREATED=true; BOOTSTRAP_SUCCESS=false; cleanup' _ "$BOOTSTRAP" "$destination" >/dev/null 2>&1 || status=$?
     [[ ! -e "$destination" ]] && pass 'incomplete checkout cleanup removes only marked destination' || fail 'incomplete checkout cleanup removes only marked destination'
+
+    destination="${TMP}/failed-application-install"
+    mkdir -p "$destination/data/config" "$destination/data/secrets" "$destination/scripts"
+    printf 'ATRIUM_DEPLOYMENT_MODE=public\n' > "$destination/data/config/runtime.env"
+    printf 'persistent-secret\n' > "$destination/data/secrets/code_server_password"
+    printf '#!/usr/bin/env bash\n' > "$destination/scripts/diagnostics.sh"
+    status=0
+    bash -c 'source "$1"; DESTINATION="$2"; CLONE_CREATED=true; APPLICATION_INSTALL_STARTED=true; BOOTSTRAP_SUCCESS=false; cleanup' _ "$BOOTSTRAP" "$destination" >/dev/null 2>&1 || status=$?
+    [[ $status -eq 0 && -f "$destination/data/config/runtime.env" && -f "$destination/data/secrets/code_server_password" && -f "$destination/scripts/diagnostics.sh" ]] &&
+        pass 'failed application installation preserves checkout, runtime configuration, and secrets for recovery' ||
+        fail 'failed application installation preserves checkout, runtime configuration, and secrets for recovery'
 }
 
 test_token_cleanup_and_private_boundary() {

@@ -21,6 +21,7 @@ DOCKER_GROUP_ACTIVE=0
 GH_TOKEN_WAS_SUPPLIED=false
 BOOTSTRAP_TMP=""
 CLONE_CREATED=false
+APPLICATION_INSTALL_STARTED=false
 BOOTSTRAP_SUCCESS=false
 
 cleanup() {
@@ -29,8 +30,12 @@ cleanup() {
         rm -rf -- "$BOOTSTRAP_TMP"
     fi
     if [[ "$CLONE_CREATED" == true && "$BOOTSTRAP_SUCCESS" != true && -n "$DESTINATION" ]]; then
-        warn "Bootstrap did not complete. Removing the incomplete checkout at ${DESTINATION}."
-        rm -rf -- "$DESTINATION"
+        if [[ "$APPLICATION_INSTALL_STARTED" == true ]]; then
+            warn "Application installation did not complete. Preserving the checkout and runtime configuration at ${DESTINATION} for recovery."
+        else
+            warn "Bootstrap did not complete before application installation. Removing the incomplete checkout at ${DESTINATION}."
+            rm -rf -- "$DESTINATION"
+        fi
     fi
     return "$status"
 }
@@ -452,6 +457,7 @@ main() {
     unset GH_TOKEN || true
 
     if confirm "Install Atrium Code ${release_tag} now?"; then
+        APPLICATION_INSTALL_STARTED=true
         run_application_installer
         log "Atrium Code installation workflow completed."
     else
