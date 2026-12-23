@@ -1,102 +1,89 @@
 # Atrium Code Installer
 
-Public bootstrap installer for the private application repository [`plexosoft/atrium-code`](https://github.com/plexosoft/atrium-code).
+Installs Atrium Code on a clean Ubuntu or Debian server running systemd.
 
-The bootstrap is designed for a clean Ubuntu or Debian server running systemd on AMD64 or ARM64.
+## Install
 
-## One-command installation
+Run this command on the server as a regular user with `sudo`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/plexosoft/atrium-code-installer/main/bootstrap.sh | bash
+curl -fsSL https://raw.githubusercontent.com/plexosoft/atrium-code-installer/v1.1.0/bootstrap.sh | bash
 ```
 
-The installer validates the host, requests confirmation, authenticates to GitHub, retrieves the latest published stable release from the private application repository, verifies the exact Git tag and commit, checks Docker, and launches the application installer.
+The installer asks for the license key you received with your purchase, downloads
+the latest release included in your license, checks it, asks you to accept the
+license terms, and starts the guided setup. You do not need a GitHub account.
+
+## Your license key
+
+The key is not displayed while you type or paste it. After it is accepted, it is
+saved in `~/.config/atrium-code/license-key`, readable only by your user, so that
+upgrades can use it. It is sent only to our license service, Keygen
+(`api.keygen.sh`). Treat it like a password.
+
+To provide the key without a prompt, set `ATRIUM_LICENSE_KEY`. To replace a saved
+key, set that variable once or delete the file. The rest of the installation still
+needs a terminal.
 
 ## Requirements
 
-- Ubuntu or Debian on AMD64 or ARM64
-- A real Linux host with systemd
-- A non-root user with `sudo`
-- Network access to GitHub and the official package repositories
-- Authorization to read `plexosoft/atrium-code`
+- Ubuntu or Debian on AMD64 or ARM64, running systemd
+- Hardware virtualization with access to `/dev/kvm`
+- A regular user with `sudo`
+- Internet access to GitHub, `api.keygen.sh` and its download servers, and system
+  package repositories
 
-GitHub Codespaces, containers, and non-systemd environments are not supported installation targets.
-
-## Private repository access
-
-The application repository is private. The user must provide their own fine-grained GitHub personal access token with:
-
-- Repository access limited to `plexosoft/atrium-code`
-- Contents: Read-only
-- Metadata: Read-only (GitHub's required repository metadata permission)
-
-The bootstrap prompts for the token without terminal echo. Alternatively, set `GH_TOKEN` in the environment before launching it. The token is not written to the checkout, shell configuration, or command line, and is cleared before the application installer starts.
-
-Never embed a maintainer's personal token in this public repository.
+Containers, GitHub Codespaces, and non-systemd environments are not supported.
+Docker is not required on the server, and the installer does not install or
+change it. Atrium Code runs Docker inside its own virtual machine.
 
 ## Options
 
-Install the latest stable release:
+| Option | Purpose |
+|---|---|
+| `--version TAG` | Install a specific release, for example `v3.0.0` |
+| `--archive FILE` | Install a release archive you already downloaded |
+| `--checksum FILE` | Checksum file, if it is not `FILE.sha256` next to the archive |
+| `--destination PATH` | Installation directory (default `~/atrium-code`) |
+| `--with-cloudflare` | Also set up Cloudflare Tunnel |
+
+To use an option, add it after `bash -s --`:
 
 ```bash
-./bootstrap.sh
+curl -fsSL https://raw.githubusercontent.com/plexosoft/atrium-code-installer/v1.1.0/bootstrap.sh | bash -s -- --with-cloudflare
 ```
 
-Install a specific stable release:
+## Servers without access to the license service
 
-```bash
-./bootstrap.sh --version v0.1.0
-```
+Copy `atrium-code-VERSION.tar.gz` and `atrium-code-VERSION.tar.gz.sha256` to the
+server, and add `--archive "$HOME/atrium-code-VERSION.tar.gz"` as shown above. No
+license key is asked for. Contact support if you need these files.
 
-Choose a destination:
+The server still needs Internet access for system packages and development tools.
 
-```bash
-./bootstrap.sh --destination "$HOME/apps/atrium-code"
-```
+## If installation fails
 
-Install Atrium Code and then configure Cloudflare Tunnel on the host:
+If the installer stops before setup begins, it removes the files it extracted.
+If it stops during setup, it keeps the installation directory, because that may
+contain the configuration and password of a virtual machine that already exists.
+Fix the reported problem and run the command it displays to continue.
 
-```bash
-./bootstrap.sh --with-cloudflare
-```
+## Integrity
 
-Cloudflare installation requires a supported systemd host and is performed by the private application's Cloudflare installer. The tunnel token is entered during that step and stored by the host installer, not in this repository.
-
-## What the bootstrap does
-
-1. Validates distribution, architecture, systemd, privileges, and destination.
-2. Requests confirmation before making host changes.
-3. Installs missing base utilities and GitHub CLI from official repositories.
-4. Requests a user-owned GitHub token and verifies private repository access.
-5. Resolves and validates a published stable release.
-6. Installs Docker Engine and Compose only when missing, after confirmation.
-7. Refuses to remove conflicting Docker packages or overwrite an existing destination.
-8. Clones over HTTPS, fetches the exact release tag, checks out its commit detached, and verifies the checked-out tag.
-9. Removes temporary keyring files and cleans up an incomplete checkout if bootstrap fails.
-10. Clears the GitHub token from the process environment before launching the application installer.
-11. Runs `scripts/install.sh`, optionally passing `--with-cloudflare`.
-
-If Docker is already present, the bootstrap checks for the Compose plugin without replacing the existing Docker distribution. If Docker exists but Compose is missing, it stops and asks the administrator to resolve that installation rather than attempting an automatic migration.
-
-Docker group membership grants root-equivalent control of the host. The bootstrap explains this and requests confirmation before adding the current user to that group.
-
-## Release integrity
-
-The bootstrap validates the release metadata and checks that the fetched Git tag resolves to a valid Git commit and that the checkout is exactly at the selected tag. Git object hashing and HTTPS protect transport and object integrity. This implementation does not claim cryptographic publisher identity verification for unsigned tags. For stronger publisher authentication, publish signed tags and add explicit signature verification before production distribution.
+Releases are downloaded over HTTPS and compared with their SHA-256 checksum. The
+checksum detects a damaged or incomplete download. It does not prove who
+published an archive, so use `--archive` only with files we sent you.
 
 ## Tests
 
 ```bash
-bash -n bootstrap.sh tests/test-bootstrap.sh
 bash tests/test-bootstrap.sh
 ```
 
-The current suite contains 13 checks covering argument validation, terminal prompts, private repository separation, token cleanup, failure cleanup, and protection of existing Docker installations. These are static and shell-level checks, not a full end-to-end installation on a clean server.
+These tests use a simulated license service and mocked system commands. They do not replace a full installation
+on a clean server.
 
-## Security
+## License
 
-- Do not commit tokens, credentials, or private release artifacts.
-- Keep this repository public and the application repository private.
-- Never put a maintainer token in the bootstrap.
-- Review changes to `bootstrap.sh` before merging.
-- Publish application releases only after the private repository CI suite passes.
+See [LICENSE](LICENSE). Atrium Code is licensed separately under the terms
+included in each release.

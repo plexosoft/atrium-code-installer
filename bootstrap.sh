@@ -1,26 +1,33 @@
 #!/usr/bin/env bash
-# Secure bootstrap for the private Atrium Code application repository.
+# Secure bootstrap for Atrium Code. Downloads the release included in the
+# customer's license, or installs an archive the customer already downloaded.
 set -Eeuo pipefail
 IFS=$'\n\t'
 umask 077
 
-readonly REPOSITORY="plexosoft/atrium-code"
-readonly INSTALLER_REPOSITORY="plexosoft/atrium-code-installer"
-readonly GH_KEYRING_URL="https://cli.github.com/packages/githubcli-archive-keyring.gpg"
-readonly GH_KEYRING_SHA256="6084d5d7bd8e288441e0e94fc6275570895da18e6751f70f057485dc2d1a811b"
-readonly GH_REPO_URL="https://cli.github.com/packages"
-readonly DOCKER_GPG_URL="https://download.docker.com/linux/${OS_ID:-ubuntu}/gpg"
+# Public identifiers of the release service. Never add a Keygen token here.
+KEYGEN_API="https://api.keygen.sh"
+readonly KEYGEN_ACCOUNT="1ded5600-356d-4dad-b4bd-760264e32100"
+readonly KEYGEN_PRODUCT="34eedf91-05ec-48d8-b5ab-43287512bed4"
 
-INSTALL_USER="$(id -un)"
-GITHUB_CREDENTIAL_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/atrium-code"
-GITHUB_CREDENTIAL_FILE="${GITHUB_CREDENTIAL_DIR}/github-token"
+# The application's scripts/upgrade.sh reads the same file.
+LICENSE_KEY_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/atrium-code"
+LICENSE_KEY_FILE="${LICENSE_KEY_DIR}/license-key"
+# Hold the key in a variable that is not exported, so that no other program
+# started by this script receives it.
+unset LICENSE_KEY
+LICENSE_KEY="${ATRIUM_LICENSE_KEY:-}"
+unset ATRIUM_LICENSE_KEY
 RELEASE_VERSION=""
+ARCHIVE=""
+CHECKSUM=""
 DESTINATION="${ATRIUM_CODE_DESTINATION:-${HOME}/atrium-code}"
 WITH_CLOUDFLARE=false
-DOCKER_GROUP_ACTIVE=0
-GH_TOKEN_WAS_SUPPLIED=false
 BOOTSTRAP_TMP=""
-CLONE_CREATED=false
+DOWNLOAD_TMP=""
+EXPECTED_VERSION=""
+DESTINATION_CREATED=false
+APPLICATION_INSTALL_STARTED=false
 BOOTSTRAP_SUCCESS=false
 
 cleanup() {
@@ -28,9 +35,17 @@ cleanup() {
     if [[ -n "$BOOTSTRAP_TMP" && -d "$BOOTSTRAP_TMP" ]]; then
         rm -rf -- "$BOOTSTRAP_TMP"
     fi
-    if [[ "$CLONE_CREATED" == true && "$BOOTSTRAP_SUCCESS" != true && -n "$DESTINATION" ]]; then
-        warn "Bootstrap did not complete. Removing the incomplete checkout at ${DESTINATION}."
-        rm -rf -- "$DESTINATION"
+    if [[ -n "$DOWNLOAD_TMP" && -d "$DOWNLOAD_TMP" ]]; then
+        rm -rf -- "$DOWNLOAD_TMP"
+    fi
+    if [[ "$DESTINATION_CREATED" == true && "$BOOTSTRAP_SUCCESS" != true && -n "$DESTINATION" ]]; then
+        if [[ "$APPLICATION_INSTALL_STARTED" == true ]]; then
+            warn "Application installation did not complete. Preserving the application and its configuration at ${DESTINATION} for recovery."
+            warn "Resolve the reported issue, then run: cd '${DESTINATION}' && ./scripts/install.sh"
+        else
+            warn "Bootstrap did not complete before application installation. Removing the files extracted to ${DESTINATION}."
+            rm -rf -- "$DESTINATION"
+        fi
     fi
     return "$status"
 }
@@ -40,6 +55,8 @@ log() { printf '[Atrium Code bootstrap] %s\n' "$*"; }
 warn() { printf '[Atrium Code bootstrap] WARNING: %s\n' "$*" >&2; }
 fail() { printf '[Atrium Code bootstrap] ERROR: %s\n' "$*" >&2; exit 1; }
 command_exists() { command -v "$1" >/dev/null 2>&1; }
+# Opening the device is the only reliable check: it exists without a terminal too.
+has_terminal() { { : </dev/tty; } 2>/dev/null; }
 
 usage() {
     cat <<'USAGE'
@@ -48,23 +65,25 @@ Atrium Code secure installer
 Usage:
   bootstrap.sh [options]
 
+Asks for your license key, downloads the latest release included in your
+license, verifies it, and starts the guided setup.
+
 Options:
-  --version TAG       Install a specific published stable release.
-                      Defaults to the latest published stable release.
+  --version TAG       Install a specific release, for example v3.0.0.
+  --archive FILE      Install a release archive you already downloaded
+                      (atrium-code-VERSION.tar.gz). No license key is needed.
+  --checksum FILE     SHA-256 file for the archive (default: FILE.sha256).
   --destination PATH  Installation directory (default: ~/atrium-code).
   --with-cloudflare   Also install Cloudflare Tunnel on this systemd host.
   --help              Show this help.
 
 Environment:
-  GH_TOKEN             Fine-grained GitHub token. If omitted, the bootstrap
-                       prompts securely. Required for the private source repo.
+  ATRIUM_LICENSE_KEY  License key. Prompted for if omitted.
   ATRIUM_CODE_DESTINATION
-                       Alternative installation directory.
+                      Alternative installation directory.
 
-The GitHub token needs read-only Contents access to plexosoft/atrium-code.
-The installer stores the verified token in the user's private Atrium Code
-configuration directory (mode 0700, token file mode 0600) so upgrades can reuse
-it. It never stores the token in the application checkout or runtime configuration.
+The accepted license key is saved for upgrades in
+~/.config/atrium-code/license-key, readable only by your user.
 USAGE
 }
 
@@ -78,6 +97,24 @@ parse_arguments() {
                 ;;
             --version=*)
                 RELEASE_VERSION="${1#*=}"
+                shift
+                ;;
+            --archive)
+                (($# >= 2)) || fail "--archive requires a file."
+                ARCHIVE="$2"
+                shift 2
+                ;;
+            --archive=*)
+                ARCHIVE="${1#*=}"
+                shift
+                ;;
+            --checksum)
+                (($# >= 2)) || fail "--checksum requires a file."
+                CHECKSUM="$2"
+                shift 2
+                ;;
+            --checksum=*)
+                CHECKSUM="${1#*=}"
                 shift
                 ;;
             --destination)
@@ -108,6 +145,15 @@ parse_arguments() {
     if [[ -n "$RELEASE_VERSION" ]]; then
         validate_release_tag_format "$RELEASE_VERSION"
     fi
+    if [[ -n "$ARCHIVE" ]]; then
+        [[ -z "$RELEASE_VERSION" ]] || fail "--version cannot be combined with --archive; the archive determines the version."
+        [[ -f "$ARCHIVE" && -r "$ARCHIVE" ]] || fail "Release archive not found: ${ARCHIVE}"
+        [[ -n "$CHECKSUM" ]] || CHECKSUM="${ARCHIVE}.sha256"
+        [[ -f "$CHECKSUM" && -r "$CHECKSUM" ]] ||
+            fail "Checksum file not found: ${CHECKSUM}. Download the .sha256 file supplied with your release."
+    elif [[ -n "$CHECKSUM" ]]; then
+        fail "--checksum requires --archive."
+    fi
 }
 
 validate_release_tag_format() {
@@ -118,7 +164,7 @@ validate_release_tag_format() {
 
 confirm() {
     local prompt="$1" reply
-    [[ -r /dev/tty ]] || fail "Interactive confirmation is required. Run the bootstrap from a terminal."
+    has_terminal || fail "Interactive confirmation is required. Run the bootstrap from a terminal."
     read -r -p "$prompt [y/N] " reply </dev/tty
     [[ "$reply" =~ ^([yY]|[yY][eE][sS])$ ]]
 }
@@ -129,8 +175,6 @@ require_supported_host() {
     # shellcheck disable=SC1091
     . /etc/os-release
     OS_ID="${ID:-unknown}"
-    OS_VERSION="${VERSION_ID:-unknown}"
-    OS_CODENAME="${VERSION_CODENAME:-}"
 
     case "$OS_ID" in
         ubuntu|debian) ;;
@@ -173,7 +217,8 @@ require_supported_host() {
 
 install_base_tools() {
     local missing=() package
-    for package in ca-certificates curl git gnupg; do
+    local -a packages=(ca-certificates curl python3 tar gzip)
+    for package in "${packages[@]}"; do
         dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -q 'install ok installed' || missing+=("$package")
     done
     ((${#missing[@]} == 0)) && { log "Base tools are already installed."; return; }
@@ -181,252 +226,254 @@ install_base_tools() {
     log "Missing base packages: ${missing[*]}"
     confirm "Install required base packages using APT?" || fail "Installation cancelled."
     sudo apt-get update
-    sudo apt-get install -y ca-certificates curl git gnupg
+    sudo apt-get install -y "${missing[@]}"
 }
 
-install_github_cli() {
-    command_exists gh && { log "GitHub CLI is already installed: $(gh --version | head -n 1)"; return; }
+# Prints the release client. It is passed to Python as an argument; the license
+# key is passed through the environment and never appears in the process list.
+keygen_client_source() {
+    cat <<'PYTHON'
+import http.client, json, os, re, sys, urllib.error, urllib.request
+from urllib.parse import quote, urlencode, urljoin, urlsplit
 
-    log "GitHub CLI is required to authenticate to the private Atrium Code repository."
-    confirm "Install GitHub CLI from its official APT repository?" || fail "Installation cancelled."
+STABLE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+MAX_BYTES = 128 * 1024 * 1024
+NETWORK_ERRORS = (urllib.error.URLError, http.client.HTTPException, OSError)
 
-    local tmp keyring_tmp arch
-    tmp="$(mktemp -d)"
-    BOOTSTRAP_TMP="$tmp"
-    keyring_tmp="${tmp}/githubcli-archive-keyring.gpg"
-    curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-        "$GH_KEYRING_URL" --output "$keyring_tmp" ||
-        fail "Could not download the GitHub CLI APT keyring."
-    printf '%s  %s\n' "$GH_KEYRING_SHA256" "$keyring_tmp" |
-        sha256sum --check --status ||
-        fail "GitHub CLI APT keyring checksum mismatch. Refusing installation."
 
-    arch="$(dpkg --print-architecture)"
-    sudo install -d -m 0755 /etc/apt/keyrings
-    sudo install -m 0644 "$keyring_tmp" /etc/apt/keyrings/githubcli-archive-keyring.gpg
-    printf 'deb [arch=%s signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] %s stable main\n' \
-        "$arch" "$GH_REPO_URL" |
-        sudo tee /etc/apt/sources.list.d/github-cli.list >/dev/null
-    sudo chmod 0644 /etc/apt/sources.list.d/github-cli.list
-    sudo apt-get update
-    sudo apt-get install -y gh
-    rm -rf -- "$tmp"
-    BOOTSTRAP_TMP=""
-    command_exists gh || fail "GitHub CLI installation did not provide the gh command."
-    log "Installed $(gh --version | head -n 1)."
+class ReleaseError(Exception):
+    def __init__(self, message, status=1):
+        super().__init__(message)
+        self.status = status
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    # urllib would send the license key to the file host.
+    def redirect_request(self, *args):
+        return None
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
+
+
+def checked_url(url):
+    parts = urlsplit(url)
+    if parts.scheme != "https" and not (parts.scheme == "http" and parts.hostname == "127.0.0.1"):
+        raise ReleaseError("Refusing to use a release address that is not HTTPS.")
+    return url
+
+
+def call(path):
+    request = urllib.request.Request(checked_url(BASE + path), headers={
+        "Accept": "application/vnd.api+json",
+        "Authorization": "License " + KEY,
+        "User-Agent": "atrium-code",
+    })
+    try:
+        with OPENER.open(request, timeout=60) as response:
+            headers, body = response.headers, response.read()
+    except urllib.error.HTTPError as exc:
+        headers, body = exc.headers, exc.read()
+        if exc.code >= 400:
+            try:
+                detail = str(json.loads(body)["errors"][0]["detail"])
+            except (ValueError, KeyError, IndexError, TypeError):
+                detail = "HTTP %d" % exc.code
+            detail = "".join(ch for ch in detail if ch.isprintable())[:300]
+            if exc.code == 401:
+                raise ReleaseError("The license key is not valid: " + detail, 3)
+            if exc.code == 403:
+                raise ReleaseError("The license does not allow this download: " + detail, 3)
+            raise ReleaseError("The release service refused the request: " + detail)
+    except NETWORK_ERRORS:
+        raise ReleaseError("Could not reach the release service. Check the network connection.")
+    try:
+        return headers, json.loads(body) if body else {}
+    except ValueError:
+        return headers, {}
+
+
+def find_release(version):
+    query = urlencode({"product": PRODUCT, "channel": "stable", "status": "PUBLISHED", "limit": 100})
+    releases = {}
+    for item in call("releases?" + query)[1].get("data") or []:
+        attributes = item.get("attributes") or {}
+        number = str(attributes.get("version") or "")
+        if attributes.get("status") == "PUBLISHED" and STABLE.fullmatch(number):
+            releases[number] = str(item["id"])
+    if version and version not in releases:
+        raise ReleaseError("Release v%s does not exist or is not included in this license." % version)
+    if not releases:
+        raise ReleaseError("No release is available for this license.")
+    version = version or max(releases, key=lambda number: tuple(map(int, number.split("."))))
+    return version, releases[version]
+
+
+def download(release_id, name, target):
+    headers, body = call("releases/%s/artifacts/%s" % (quote(release_id, safe=""), quote(name, safe="")))
+    location = headers.get("Location") or ((body.get("data") or {}).get("links") or {}).get("redirect")
+    if not location:
+        raise ReleaseError("The release file is not available yet.")
+    # This request goes to the file host and must not carry the license key.
+    request = urllib.request.Request(checked_url(urljoin(BASE, location)), headers={"User-Agent": "atrium-code"})
+    try:
+        with OPENER.open(request, timeout=60) as response, open(target, "wb") as output:
+            total = 0
+            for chunk in iter(lambda: response.read(1024 * 1024), b""):
+                total += len(chunk)
+                if total > MAX_BYTES:
+                    raise ReleaseError("The release file is larger than expected.")
+                output.write(chunk)
+    except NETWORK_ERRORS:
+        raise ReleaseError("Could not download %s." % name)
+
+
+KEY = os.environ.pop("ATRIUM_LICENSE_KEY", "")
+API, ACCOUNT, PRODUCT, COMMAND, VERSION = sys.argv[1:6]
+BASE = "%s/v1/accounts/%s/" % (API, quote(ACCOUNT, safe=""))
+try:
+    if not re.fullmatch(r"[\x21-\x7e]{1,4096}", KEY):
+        raise ReleaseError("The license key contains invalid characters.", 3)
+    number, identifier = find_release(VERSION)
+    if COMMAND == "select":
+        print(number)
+    else:
+        for suffix in ("", ".sha256"):
+            filename = "atrium-code-%s.tar.gz%s" % (number, suffix)
+            download(identifier, filename, os.path.join(sys.argv[6], filename))
+except ReleaseError as exc:
+    print("[Atrium Code bootstrap] ERROR: %s" % exc, file=sys.stderr)
+    sys.exit(exc.status)
+PYTHON
 }
 
-authenticate_github() {
-    log "GitHub authorization is required to download private source code."
-    if [[ -z "${GH_TOKEN:-}" ]]; then
-        [[ -r /dev/tty ]] || fail "Provide GH_TOKEN or run this bootstrap from a terminal."
-        printf 'Create a fine-grained personal access token for %s.\n' "$REPOSITORY" >/dev/tty
-        printf 'Required permission: Contents, Read-only. Repository metadata is also required.\n' >/dev/tty
-        local entered_token
-        read -rsp "GitHub fine-grained token: " entered_token </dev/tty
-        printf '\n' >/dev/tty
-        [[ -n "$entered_token" ]] || fail "No GitHub token supplied."
-        export GH_TOKEN="$entered_token"
-        unset entered_token
-        GH_TOKEN_WAS_SUPPLIED=true
-    else
-        log "Using the GitHub token supplied through GH_TOKEN."
-    fi
-
-    gh auth status --hostname github.com >/dev/null 2>&1 ||
-        fail "GitHub token validation failed. Check its validity, repository access and organization approval."
+# Exit status 3 means that the license key was refused.
+keygen_client() {
+    ATRIUM_LICENSE_KEY="$LICENSE_KEY" python3 -I -c "$(keygen_client_source)" \
+        "$KEYGEN_API" "$KEYGEN_ACCOUNT" "$KEYGEN_PRODUCT" "$@" </dev/null
 }
 
-verify_repository_access() {
-    local identity
-    log "Verifying access to ${REPOSITORY}..."
-    identity="$(gh repo view "$REPOSITORY" --json nameWithOwner --jq .nameWithOwner 2>/dev/null)" ||
-        fail "The authenticated account cannot access ${REPOSITORY}. No application source was downloaded."
-    [[ "$identity" == "$REPOSITORY" ]] ||
-        fail "GitHub returned an unexpected repository identity: ${identity}."
+refuse_license_key_links() {
+    [[ ! -L "$LICENSE_KEY_DIR" && ! -L "$LICENSE_KEY_FILE" ]] ||
+        fail "Refusing to use a symbolic link for the saved license key: ${LICENSE_KEY_FILE}"
 }
 
-persist_github_auth() {
-    [[ -n "${GH_TOKEN:-}" ]] || fail "Cannot persist an empty GitHub credential."
-    [[ ! -L "$GITHUB_CREDENTIAL_DIR" ]] ||
-        fail "Refusing symbolic-link GitHub credential directory: ${GITHUB_CREDENTIAL_DIR}"
-    mkdir -p -- "$GITHUB_CREDENTIAL_DIR"
-    chmod 700 "$GITHUB_CREDENTIAL_DIR"
-    [[ ! -L "$GITHUB_CREDENTIAL_FILE" ]] ||
-        fail "Refusing symbolic-link GitHub credential file: ${GITHUB_CREDENTIAL_FILE}"
+save_license_key() {
     local temporary
-    temporary="$(mktemp "${GITHUB_CREDENTIAL_DIR}/.github-token.XXXXXX")"
-    if ! printf '%s' "$GH_TOKEN" > "$temporary"; then
+    refuse_license_key_links
+    mkdir -p -- "$LICENSE_KEY_DIR"
+    chmod 700 "$LICENSE_KEY_DIR"
+    temporary="$(mktemp "${LICENSE_KEY_DIR}/.license-key.XXXXXX")"
+    if ! { printf '%s\n' "$LICENSE_KEY" > "$temporary" && chmod 600 "$temporary" &&
+           mv -fT -- "$temporary" "$LICENSE_KEY_FILE"; }; then
         rm -f -- "$temporary"
-        fail "Could not write the GitHub credential."
+        fail "Could not save the license key in ${LICENSE_KEY_DIR}."
     fi
-    chmod 600 "$temporary"
-    mv -f -- "$temporary" "$GITHUB_CREDENTIAL_FILE"
-    chmod 700 "$GITHUB_CREDENTIAL_DIR"
-    log "Saved GitHub authorization securely for future Atrium Code upgrades."
+    log "Saved the license key for future upgrades in ${LICENSE_KEY_FILE}."
 }
 
-select_release() {
-    local release_data tag draft prerelease
-    if [[ -n "$RELEASE_VERSION" ]]; then
-        release_data="$(gh api "repos/${REPOSITORY}/releases/tags/${RELEASE_VERSION}" \
-            --jq '[.tag_name, (.draft | tostring), (.prerelease | tostring)] | @tsv' 2>/dev/null)" ||
-            fail "Release ${RELEASE_VERSION} was not found or is inaccessible."
-        IFS=$'\t' read -r tag draft prerelease <<< "$release_data"
-        [[ "$tag" == "$RELEASE_VERSION" ]] || fail "GitHub returned a different tag."
-    else
-        tag="$(gh api "repos/${REPOSITORY}/releases/latest" --jq .tag_name 2>/dev/null)" ||
-            fail "No published stable release exists for ${REPOSITORY}."
-        [[ -n "$tag" ]] || fail "GitHub returned an empty release tag."
-        release_data="$(gh api "repos/${REPOSITORY}/releases/tags/${tag}" \
-            --jq '[.tag_name, (.draft | tostring), (.prerelease | tostring)] | @tsv' 2>/dev/null)" ||
-            fail "Could not validate the latest release metadata."
-        IFS=$'\t' read -r tag draft prerelease <<< "$release_data"
+# Finds a license key that the release service accepts and the release to
+# install. Sets EXPECTED_VERSION.
+select_licensed_release() {
+    local status
+    refuse_license_key_links
+    if [[ -z "$LICENSE_KEY" && -f "$LICENSE_KEY_FILE" ]]; then
+        log "Using the license key saved in ${LICENSE_KEY_FILE}."
+        LICENSE_KEY="$(cat -- "$LICENSE_KEY_FILE")"
     fi
-
-    validate_release_tag_format "$tag"
-    [[ "$draft" == false ]] || fail "Release ${tag} is a draft."
-    [[ "$prerelease" == false ]] || fail "Release ${tag} is a prerelease."
-    printf '%s\n' "$tag"
-}
-
-install_docker() {
-    if command_exists docker; then
-        if docker compose version >/dev/null 2>&1 || sudo docker compose version >/dev/null 2>&1; then
-            log "Docker CLI and Compose are already installed."
-        else
-            fail "Docker is already installed, but the Compose plugin is unavailable. The bootstrap will not replace or migrate an existing Docker installation. Install the Docker Compose plugin for your existing Docker distribution, then rerun this installer."
+    LICENSE_KEY="${LICENSE_KEY//[[:space:]]/}"
+    while true; do
+        if [[ -n "$LICENSE_KEY" ]]; then
+            log "Checking the license key..."
+            status=0
+            EXPECTED_VERSION="$(keygen_client select "${RELEASE_VERSION#v}")" || status=$?
+            ((status != 0)) || break
+            ((status == 3)) || fail "Could not find a release to install."
         fi
-    else
-        local conflicts=() package
-        for package in docker.io docker-compose docker-compose-v2 docker-doc podman-docker containerd runc; do
-            if dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -q 'install ok installed'; then
-                conflicts+=("$package")
-            fi
-        done
-        ((${#conflicts[@]} == 0)) ||
-            fail "Potentially conflicting packages are installed: ${conflicts[*]}. Review Docker migration guidance. Nothing will be removed automatically."
-
-        local distro_repo="$OS_ID"
-        local codename="$OS_CODENAME"
-        [[ -n "$codename" ]] || fail "Cannot determine the distribution codename."
-        local arch tmp
-        arch="$(dpkg --print-architecture)"
-        log "Docker Engine and Compose are missing."
-        log "The installer will configure Docker's official ${OS_ID} APT repository."
-        confirm "Install Docker Engine and Docker Compose?" || fail "Installation cancelled."
-
-        tmp="$(mktemp -d)"
-        BOOTSTRAP_TMP="$tmp"
-        curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-            "https://download.docker.com/linux/${distro_repo}/gpg" --output "${tmp}/docker.asc" ||
-            fail "Could not download Docker's official signing key."
-        sudo install -m 0755 -d /etc/apt/keyrings
-        sudo install -m 0644 "${tmp}/docker.asc" /etc/apt/keyrings/docker.asc
-        sudo chmod a+r /etc/apt/keyrings/docker.asc
-        printf 'Types: deb\nURIs: https://download.docker.com/linux/%s\nSuites: %s\nComponents: stable\nArchitectures: %s\nSigned-By: /etc/apt/keyrings/docker.asc\n' \
-            "$distro_repo" "$codename" "$arch" |
-            sudo tee /etc/apt/sources.list.d/docker.sources >/dev/null
-        sudo chmod 0644 /etc/apt/sources.list.d/docker.sources
-        sudo apt-get update
-        local candidate
-        candidate="$(apt-cache policy docker-ce | sed -n 's/^[[:space:]]*Candidate: //p')"
-        [[ -n "$candidate" && "$candidate" != "(none)" ]] ||
-            fail "Docker has no installable package candidate for ${OS_ID}/${codename}/${arch}."
-        sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
-        sudo systemctl enable --now docker
-        rm -rf -- "$tmp"
-        BOOTSTRAP_TMP=""
-    fi
-
-    getent group docker >/dev/null || sudo groupadd docker
-    if id -nG | tr ' ' '\n' | grep -qx docker; then
-        DOCKER_GROUP_ACTIVE=1
-    else
-        log "The current user needs Docker group access."
-        log "Membership in the docker group grants root-equivalent control of this host."
-        confirm "Add ${INSTALL_USER} to the docker group?" || fail "Docker group configuration cancelled."
-        sudo usermod -aG docker "$INSTALL_USER"
-        DOCKER_GROUP_ACTIVE=0
-        log "Docker group membership will take effect at the next login. This session will use sg docker."
-    fi
-
-    if [[ "$DOCKER_GROUP_ACTIVE" -eq 1 ]]; then
-        docker version >/dev/null 2>&1 || fail "Docker daemon is not responding."
-        docker compose version >/dev/null 2>&1 || fail "Docker Compose plugin is unavailable."
-    else
-        sudo docker version >/dev/null 2>&1 || fail "Docker daemon is not responding."
-        sudo docker compose version >/dev/null 2>&1 || fail "Docker Compose plugin is unavailable."
-    fi
+        has_terminal || fail "A valid license key is required. Run the bootstrap from a terminal, or set ATRIUM_LICENSE_KEY."
+        printf 'Atrium Code license key (hidden while you type): ' >/dev/tty
+        IFS= read -r -s LICENSE_KEY </dev/tty || fail "Could not read the license key."
+        printf '\n' >/dev/tty
+        LICENSE_KEY="${LICENSE_KEY//[[:space:]]/}"
+    done
+    [[ "$EXPECTED_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "The release service returned an invalid version."
+    save_license_key
 }
 
-clone_release() {
-    local tag="$1"
-    mkdir -p "$(dirname "$DESTINATION")"
+download_release() {
+    log "Downloading Atrium Code v${EXPECTED_VERSION}..."
+    DOWNLOAD_TMP="$(mktemp -d)"
+    keygen_client fetch "$EXPECTED_VERSION" "$DOWNLOAD_TMP" || fail "Could not download the release."
+    LICENSE_KEY=""
+    ARCHIVE="${DOWNLOAD_TMP}/atrium-code-${EXPECTED_VERSION}.tar.gz"
+    CHECKSUM="${ARCHIVE}.sha256"
+}
+
+extract_archive() {
+    local expected actual entries listing root version parent
+    IFS=$' \t' read -r expected _ < "$CHECKSUM" || true
+    [[ "$expected" =~ ^[0-9a-fA-F]{64}$ ]] || fail "Checksum file does not contain a SHA-256 digest: ${CHECKSUM}"
+    actual="$(sha256sum < "$ARCHIVE")"
+    actual="${actual%% *}"
+    [[ "$actual" == "${expected,,}" ]] ||
+        fail "The release archive does not match its checksum. Download both files again."
+
+    entries="$(tar -tzf "$ARCHIVE")" || fail "The release archive cannot be read."
+    root="${entries%%/*}"
+    [[ "$root" =~ ^atrium-code-(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] ||
+        fail "This file is not a stable Atrium Code release archive."
+    version="${root#atrium-code-}"
+    [[ -z "$EXPECTED_VERSION" || "$version" == "$EXPECTED_VERSION" ]] ||
+        fail "The download contains v${version} instead of v${EXPECTED_VERSION}."
+    if grep -Evq "^${root//./\\.}/" <<< "$entries" || grep -Eq '(^|/)\.\.(/|$)' <<< "$entries"; then
+        fail "The release archive contains unexpected paths."
+    fi
+    listing="$(tar -tvzf "$ARCHIVE")" || fail "The release archive cannot be read."
+    if grep -Evq '^[-d]' <<< "$listing"; then
+        fail "The release archive contains links or special files."
+    fi
+
     [[ ! -e "$DESTINATION" && ! -L "$DESTINATION" ]] ||
         fail "Destination appeared during installation: $DESTINATION. Refusing to overwrite it."
-    log "Downloading private release ${tag} over authenticated HTTPS..."
+    parent="$(dirname "$DESTINATION")"
+    mkdir -p "$parent"
+    # Extract beside the destination so publishing it is a single rename.
+    BOOTSTRAP_TMP="$(mktemp -d "${parent}/.atrium-code-extract.XXXXXX")"
+    tar -xzf "$ARCHIVE" -C "$BOOTSTRAP_TMP" --no-same-owner || fail "Could not extract the release archive."
+    [[ "$(cat "${BOOTSTRAP_TMP}/${root}/VERSION" 2>/dev/null)" == "$version" ]] ||
+        fail "The release archive version does not match its contents."
+    [[ -f "${BOOTSTRAP_TMP}/${root}/scripts/install.sh" ]] ||
+        fail "The release archive does not contain scripts/install.sh."
+    chmod u+x "${BOOTSTRAP_TMP}/${root}"/scripts/*.sh
+    mv -T -- "${BOOTSTRAP_TMP}/${root}" "$DESTINATION" || fail "Could not create ${DESTINATION}."
+    DESTINATION_CREATED=true
+    rm -rf -- "$BOOTSTRAP_TMP"
+    BOOTSTRAP_TMP=""
+    log "Verified release archive v${version}."
+}
 
-    CLONE_CREATED=true
-    git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
-        clone --no-checkout "https://github.com/${REPOSITORY}.git" "$DESTINATION" ||
-        fail "Could not clone the private Atrium Code repository."
-
-    [[ -d "$DESTINATION/.git" ]] || fail "Git clone did not create a valid checkout."
-    git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
-        -C "$DESTINATION" fetch --force origin \
-        "refs/tags/${tag}:refs/tags/${tag}" ||
-        fail "Could not fetch release tag ${tag}."
-
-    local commit checked_out_tag
-    commit="$(git -C "$DESTINATION" rev-parse "${tag}^{commit}")" ||
-        fail "Could not resolve release tag ${tag}."
-    [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || fail "Release tag resolved to an invalid Git commit."
-    git -C "$DESTINATION" checkout --detach "$commit" ||
-        fail "Could not check out release commit."
-    checked_out_tag="$(git -C "$DESTINATION" describe --tags --exact-match HEAD 2>/dev/null)" ||
-        fail "Checkout is not positioned at an exact release tag."
-    [[ "$checked_out_tag" == "$tag" ]] || fail "Checked out tag does not match the selected release."
-
-    [[ -f "$DESTINATION/scripts/install.sh" && -r "$DESTINATION/scripts/install.sh" ]] ||
-        fail "The selected release does not contain a readable scripts/install.sh."
-    chmod u+x "$DESTINATION"/scripts/*.sh 2>/dev/null || true
-    [[ -x "$DESTINATION/scripts/install.sh" ]] ||
-        fail "Could not make scripts/install.sh executable."
-
-    log "Verified release ${tag} at commit ${commit}."
+accept_license() {
+    [[ -s "${DESTINATION}/LICENSE" ]] || fail "The release does not contain its license."
+    log "Atrium Code is licensed under the terms in ${DESTINATION}/LICENSE."
+    if confirm "Display the license now?"; then
+        cat -- "${DESTINATION}/LICENSE" >/dev/tty
+    fi
+    confirm "Do you accept the license terms?" || fail "License terms were not accepted. Nothing was installed."
 }
 
 run_application_installer() {
     local installer_args=()
     [[ "$WITH_CLOUDFLARE" == true ]] && installer_args+=(--with-cloudflare)
 
-    [[ -r /dev/tty ]] ||
+    has_terminal ||
         fail "An interactive terminal is required to configure Atrium Code."
-
-    unset GH_TOKEN || true
 
     log "Starting the Atrium Code application installer."
 
-    if [[ "$DOCKER_GROUP_ACTIVE" -eq 1 ]]; then
-        (
-            cd "$DESTINATION"
-            ./scripts/install.sh "${installer_args[@]}"
-        ) </dev/tty
-    else
-        local quoted_destination quoted_args=""
-        printf -v quoted_destination '%q' "$DESTINATION"
-
-        local arg
-        for arg in "${installer_args[@]}"; do
-            printf -v arg '%q' "$arg"
-            quoted_args+=" ${arg}"
-        done
-
-        sg docker -c \
-            "cd ${quoted_destination} && exec ./scripts/install.sh${quoted_args}" \
-            </dev/tty
-    fi
+    (
+        cd "$DESTINATION"
+        ./scripts/install.sh "${installer_args[@]}"
+    ) </dev/tty
 }
 
 main() {
@@ -434,28 +481,28 @@ main() {
     require_supported_host
 
     log "Atrium Code will be installed into: ${DESTINATION}"
-    log "Application source is private. GitHub authorization is required."
     confirm "Continue with Atrium Code installation?" || fail "Installation cancelled."
 
     install_base_tools
-    install_github_cli
-    authenticate_github
-    verify_repository_access
-    persist_github_auth
-
     local release_tag
-    release_tag="$(select_release)"
-    log "Selected stable release: ${release_tag}"
-
-    install_docker
-    clone_release "$release_tag"
-    unset GH_TOKEN || true
+    if [[ -z "$ARCHIVE" ]]; then
+        select_licensed_release
+        download_release
+    fi
+    extract_archive
+    if [[ -n "$DOWNLOAD_TMP" ]]; then
+        rm -rf -- "$DOWNLOAD_TMP"
+        DOWNLOAD_TMP=""
+    fi
+    release_tag="v$(cat "${DESTINATION}/VERSION")"
+    accept_license
 
     if confirm "Install Atrium Code ${release_tag} now?"; then
+        APPLICATION_INSTALL_STARTED=true
         run_application_installer
         log "Atrium Code installation workflow completed."
     else
-        log "Source checkout is ready. To install later, run: cd '${DESTINATION}' && ./scripts/install.sh"
+        log "Atrium Code is ready in ${DESTINATION}. To install later, run: cd '${DESTINATION}' && ./scripts/install.sh"
         [[ "$WITH_CLOUDFLARE" == false ]] ||
             log "Cloudflare was requested but not installed because application installation was skipped."
     fi

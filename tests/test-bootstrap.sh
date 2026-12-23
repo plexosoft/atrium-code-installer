@@ -6,173 +6,238 @@ BOOTSTRAP="${ROOT}/bootstrap.sh"
 PASS=0
 FAIL=0
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+MOCK_PID=""
+trap '[[ -z "$MOCK_PID" ]] || kill "$MOCK_PID" 2>/dev/null || true; rm -rf "$TMP"' EXIT
+# Keep the tests away from the real license key and its saved copy.
+unset ATRIUM_LICENSE_KEY
+export HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/home/.config"
+mkdir -p "$HOME"
 
 pass() { printf 'PASS: %s\n' "$1"; PASS=$((PASS + 1)); }
 fail() { printf 'FAIL: %s\n' "$1"; FAIL=$((FAIL + 1)); }
-assert_true() { if "$@"; then pass "$ASSERT_DESCRIPTION"; else fail "$ASSERT_DESCRIPTION"; fi; }
-
-run_isolated() {
-    local name="$1"; shift
-    local output="${TMP}/${name}.out" status=0
-    bash -c 'set -Eeuo pipefail; source "$1"; shift; "$@"' _ "$BOOTSTRAP" "$@" >"$output" 2>&1 || status=$?
-    printf '%s\n' "$status" > "${TMP}/${name}.status"
-}
-
 # Static contract tests retained as quick guardrails.
 test_syntax() {
     bash -n "$BOOTSTRAP" && bash -n "${ROOT}/tests/test-bootstrap.sh" && pass 'Bash syntax validation' || fail 'Bash syntax validation'
 }
 test_help_and_arguments() {
     local out="${TMP}/help" status=0
-    bash "$BOOTSTRAP" --help >"$out" && grep -Fq 'plexosoft/atrium-code' "$out" && grep -Fq -- '--with-cloudflare' "$out" && pass 'help identifies private app and Cloudflare option' || fail 'help identifies private app and Cloudflare option'
+    bash "$BOOTSTRAP" --help >"$out" && grep -Fq 'ATRIUM_LICENSE_KEY' "$out" && grep -Fq -- '--with-cloudflare' "$out" && pass 'help describes the license key and Cloudflare option' || fail 'help describes the license key and Cloudflare option'
     bash "$BOOTSTRAP" --unknown >/dev/null 2>&1 && status=0 || status=$?
     [[ $status -ne 0 ]] && pass 'unknown arguments rejected' || fail 'unknown arguments rejected'
     bash "$BOOTSTRAP" --version ../main >/dev/null 2>&1 && status=0 || status=$?
     [[ $status -ne 0 ]] && pass 'unsafe release tags rejected' || fail 'unsafe release tags rejected'
+    if bash "$BOOTSTRAP" --help | grep -q -- '--license-key'; then fail 'no option exposes the license key'; else pass 'no option exposes the license key'; fi
 }
 
-# Mocked GitHub CLI. It records no credentials and returns deterministic API data.
-make_gh_mock() {
-    mkdir -p "$TMP/bin"
-    cat > "$TMP/bin/gh" <<'GH'
-#!/usr/bin/env bash
-set -Eeuo pipefail
-case "$*" in
-  'auth status --hostname github.com') [[ "${GH_MOCK_AUTH:-valid}" == valid ]] ;;
-  'auth login --hostname github.com --with-token')
-    token="$(cat)"
-    [[ -n "${token:-}" ]] ;;
-  'repo view plexosoft/atrium-code --json nameWithOwner --jq .nameWithOwner')
-    [[ "${GH_MOCK_REPO:-allowed}" == allowed ]] || exit 1
-    printf '%s\n' "${GH_MOCK_IDENTITY:-plexosoft/atrium-code}" ;;
-  'api repos/plexosoft/atrium-code/releases/latest --jq .tag_name')
-    [[ "${GH_MOCK_LATEST:-v0.1.0}" != none ]] || exit 1
-    printf '%s\n' "${GH_MOCK_LATEST:-v0.1.0}" ;;
-  'api repos/plexosoft/atrium-code/releases/tags/'*)
-    tag="$2"
-    case "$tag" in
-      *v0.1.0*) printf '%s\tfalse\tfalse\n' "${GH_MOCK_TAG:-v0.1.0}" ;;
-      *v9.9.9*) printf '%s\tfalse\ttrue\n' 'v9.9.9' ;;
-      *) printf '%s\tfalse\tfalse\n' "$tag" ;;
-    esac ;;
-  *) printf 'Unexpected gh invocation: %s\n' "$*" >&2; exit 90 ;;
-esac
-GH
-    chmod +x "$TMP/bin/gh"
+test_no_host_docker_changes() {
+    if grep -Eq 'docker-ce|usermod|groupadd|sg docker|download\.docker\.com' "$BOOTSTRAP"; then
+        fail 'bootstrap does not install Docker or change Docker group membership'
+    else
+        pass 'bootstrap does not install Docker or change Docker group membership'
+    fi
 }
 
-test_authentication_and_repo_access() {
-    make_gh_mock
-    local status=0
-    PATH="$TMP/bin:$PATH" GH_TOKEN=test-token bash -c 'source "$1"; authenticate_github' _ "$BOOTSTRAP" >/dev/null 2>&1 && status=0 || status=$?
-    [[ $status -eq 0 ]] && pass 'valid GitHub token accepted' || fail 'valid GitHub token accepted'
-
-    status=0
-    PATH="$TMP/bin:$PATH" GH_TOKEN=test-token GH_MOCK_AUTH=invalid bash -c 'source "$1"; authenticate_github' _ "$BOOTSTRAP" >/dev/null 2>&1 && status=0 || status=$?
-    [[ $status -ne 0 ]] && pass 'invalid GitHub token rejected' || fail 'invalid GitHub token rejected'
-
-    status=0
-    PATH="$TMP/bin:$PATH" GH_TOKEN=test-token GH_MOCK_REPO=denied bash -c 'source "$1"; verify_repository_access' _ "$BOOTSTRAP" >/dev/null 2>&1 && status=0 || status=$?
-    [[ $status -ne 0 ]] && pass 'private repository access denial handled' || fail 'private repository access denial handled'
-
-    status=0
-    PATH="$TMP/bin:$PATH" GH_TOKEN=test-token bash -c '
-      source "$1"
-      GITHUB_CREDENTIAL_DIR="$2/credentials"
-      GITHUB_CREDENTIAL_FILE="$GITHUB_CREDENTIAL_DIR/github-token"
-      persist_github_auth
-      [[ "$(cat "$GITHUB_CREDENTIAL_FILE")" == test-token ]]
-      [[ "$(stat -c %a "$GITHUB_CREDENTIAL_DIR")" == 700 ]]
-      [[ "$(stat -c %a "$GITHUB_CREDENTIAL_FILE")" == 600 ]]
-    ' _ "$BOOTSTRAP" "$TMP" >/dev/null 2>&1 && status=0 || status=$?
-    [[ $status -eq 0 ]] && pass 'verified installation token persisted with owner-only permissions' || fail 'verified installation token persisted with owner-only permissions'
-
-    status=0
-    PATH="$TMP/bin:$PATH" GH_TOKEN=test-token GH_MOCK_IDENTITY=attacker/other bash -c 'source "$1"; verify_repository_access' _ "$BOOTSTRAP" >/dev/null 2>&1 && status=0 || status=$?
-    [[ $status -ne 0 ]] && pass 'unexpected repository identity rejected' || fail 'unexpected repository identity rejected'
+make_archive() { # OUTPUT ROOT_NAME [VERSION]
+    local work; work="$(mktemp -d "$TMP/archive.XXXXXX")"
+    mkdir -p "$work/$2/scripts"
+    printf '%s\n' "${3:-${2#atrium-code-}}" > "$work/$2/VERSION"
+    printf 'License text\n' > "$work/$2/LICENSE"
+    printf '#!/bin/sh\nexit "${INSTALL_EXIT:-0}"\n' > "$work/$2/scripts/install.sh"
+    [[ -z "${ADD_LINK:-}" ]] || ln -s /etc/passwd "$work/$2/link"
+    [[ -z "${ADD_STRAY:-}" ]] || { printf x > "$work/stray"; }
+    tar -czf "$1" -C "$work" "$2" $([[ -z "${ADD_STRAY:-}" ]] || printf stray)
+    (cd "$(dirname "$1")" && sha256sum "$(basename "$1")" > "$(basename "$1").sha256")
+}
+try_extract() { # ARCHIVE DESTINATION
+    bash -c 'source "$1"; parse_arguments --archive "$2" --destination "$3"; extract_archive; BOOTSTRAP_SUCCESS=true' _ "$BOOTSTRAP" "$1" "$2" >"$TMP/extract.out" 2>&1
+}
+expect_rejected() { # DESCRIPTION ARCHIVE MESSAGE
+    local destination="$TMP/rejected"
+    if try_extract "$2" "$destination" || [[ -e "$destination" ]] || ! grep -Fq "$3" "$TMP/extract.out" ||
+       compgen -G "$TMP/.atrium-code-extract.*" >/dev/null; then
+        fail "$1"; sed 's/^/    /' "$TMP/extract.out"
+    else
+        pass "$1"
+    fi
 }
 
-test_release_selection() {
-    make_gh_mock
-    local selected status=0
-    selected="$(PATH="$TMP/bin:$PATH" GH_TOKEN=test-token bash -c 'source "$1"; select_release' _ "$BOOTSTRAP" 2>/dev/null)" || status=$?
-    [[ $status -eq 0 && "$selected" == v0.1.0 ]] && pass 'latest stable release selected' || fail 'latest stable release selected'
+test_archive_install() {
+    local dir="$TMP/customer downloads"
+    mkdir -p "$dir"
+    # A browser may rename the download; only the digest and contents matter.
+    make_archive "$dir/atrium (1).tar.gz" atrium-code-2.4.0
+    if try_extract "$dir/atrium (1).tar.gz" "$TMP/purchased" && [[ -x "$TMP/purchased/scripts/install.sh" && "$(cat "$TMP/purchased/VERSION")" == 2.4.0 ]]; then
+        pass 'purchased archive is verified and extracted'
+    else fail 'purchased archive is verified and extracted'; cat "$TMP/extract.out"; fi
 
-    status=0
-    PATH="$TMP/bin:$PATH" GH_TOKEN=test-token GH_MOCK_TAG=v9.9.9 bash -c 'source "$1"; RELEASE_VERSION=v9.9.9; select_release' _ "$BOOTSTRAP" >/dev/null 2>&1 || status=$?
-    [[ $status -ne 0 ]] && pass 'prerelease metadata rejected' || fail 'prerelease metadata rejected'
+    cp "$dir/atrium (1).tar.gz" "$dir/bad.tar.gz"; printf '%064d  bad.tar.gz\n' 0 > "$dir/bad.tar.gz.sha256"
+    expect_rejected 'archive with a wrong checksum rejected' "$dir/bad.tar.gz" 'does not match its checksum'
+    make_archive "$dir/other.tar.gz" other-product-1.0.0
+    expect_rejected 'unrelated archive rejected' "$dir/other.tar.gz" 'not a stable Atrium Code release archive'
+    make_archive "$dir/mismatch.tar.gz" atrium-code-2.4.0 9.9.9
+    expect_rejected 'archive with inconsistent version rejected' "$dir/mismatch.tar.gz" 'does not match its contents'
+    ADD_LINK=1 make_archive "$dir/link.tar.gz" atrium-code-2.4.0
+    expect_rejected 'archive containing links rejected' "$dir/link.tar.gz" 'links or special files'
+    ADD_STRAY=1 make_archive "$dir/stray.tar.gz" atrium-code-2.4.0
+    expect_rejected 'archive with files outside its root rejected' "$dir/stray.tar.gz" 'unexpected paths'
 
-    status=0
-    PATH="$TMP/bin:$PATH" GH_TOKEN=test-token GH_MOCK_LATEST=none bash -c 'source "$1"; select_release' _ "$BOOTSTRAP" >/dev/null 2>&1 || status=$?
-    [[ $status -ne 0 ]] && pass 'missing stable release handled' || fail 'missing stable release handled'
+    rm "$dir/other.tar.gz.sha256"
+    if try_extract "$dir/other.tar.gz" "$TMP/rejected"; then fail 'missing checksum rejected'; else pass 'missing checksum rejected'; fi
+    if bash "$BOOTSTRAP" --archive "$dir/bad.tar.gz" --version v1.0.0 >/dev/null 2>&1; then fail 'archive and version options conflict'; else pass 'archive and version options conflict'; fi
 }
 
-test_docker_detection() {
-    local out="${TMP}/docker.out" status=0
-    # Existing Docker with Compose must not invoke APT or package installation.
-    PATH="$PATH" bash -c '
-      source "$1"
-      command_exists() { [[ "$1" == docker ]]; }
-      docker() { [[ "$1" == version || ( "$1" == compose && "$2" == version ) ]]; }
-      sudo() { echo "SUDO_CALLED $*"; return 99; }
-      getent() { return 0; }
-      id() { printf "tester docker\\n"; }
-      install_docker
-    ' _ "$BOOTSTRAP" >"$out" 2>&1 && status=0 || status=$?
-    [[ $status -eq 0 ]] && ! grep -q 'SUDO_CALLED' "$out" && pass 'existing Docker with Compose is accepted without sudo changes' || fail 'existing Docker with Compose is accepted without sudo changes'
-
-    status=0
+# Runs main() with a terminal-free confirm and an application installer whose
+# result is controlled, to check the complete customer path.
+run_main() { # DESTINATION ACCEPT INSTALL_EXIT
     bash -c '
+      set -Eeuo pipefail
       source "$1"
-      command_exists() { [[ "$1" == docker ]]; }
-      docker() { return 1; }
-      sudo() { return 1; }
-      install_docker
-    ' _ "$BOOTSTRAP" >/dev/null 2>&1 || status=$?
-    [[ $status -ne 0 ]] && pass 'Docker without Compose fails safely without migration' || fail 'Docker without Compose fails safely without migration'
+      ACCEPT="$4"; INSTALL_RESULT="$5"
+      require_supported_host() { :; }
+      install_base_tools() { :; }
+      keygen_client() { echo KEYGEN_USED; exit 91; }
+      confirm() { case "$1" in *accept*) [[ "$ACCEPT" == yes ]] ;; Display*) return 1 ;; *) return 0 ;; esac; }
+      run_application_installer() { mkdir -p "$DESTINATION/data/secrets"; return "$INSTALL_RESULT"; }
+      main --archive "$2" --destination "$3"
+    ' _ "$BOOTSTRAP" "$TMP/customer downloads/atrium (1).tar.gz" "$1" "$2" "$3" >"$TMP/main.out" 2>&1
+}
+test_customer_flow() {
+    if run_main "$TMP/flow-ok" yes 0 && ! grep -q KEYGEN_USED "$TMP/main.out"; then pass 'archive installation completes without a license key'; else fail 'archive installation completes without a license key'; cat "$TMP/main.out"; fi
+    if run_main "$TMP/flow-declined" no 0 || [[ -e "$TMP/flow-declined" ]]; then fail 'declining the license installs nothing'; else pass 'declining the license installs nothing'; fi
+    if run_main "$TMP/flow-failed" yes 1 || [[ ! -d "$TMP/flow-failed/data/secrets" ]]; then fail 'failed application install keeps configuration and secrets'; else pass 'failed application install keeps configuration and secrets'; fi
 }
 
-test_clone_and_cleanup() {
-    local destination="${TMP}/checkout" status=0
-    # A fake git command emulates clone, fetch, tag resolution and detached checkout.
-    bash -c '
-      source "$1"
-      DESTINATION="$2"; CLONE_CREATED=false
-      git() {
-        if [[ "$1" == -c ]]; then shift 4; fi
-        if [[ "$1" == clone ]]; then
-          local target="${@: -1}"
-          mkdir -p "$target/.git" "$target/scripts"
-          printf "#!/bin/sh\nexit 0\n" > "$target/scripts/install.sh"
-          return 0
-        fi
-        if [[ "$1" == -C ]]; then
-          case "$3" in
-            fetch|checkout) return 0 ;;
-            rev-parse) printf "%040d\n" 1; return 0 ;;
-            describe) printf "v0.1.0\n"; return 0 ;;
-          esac
-        fi
-        return 1
-      }
-      clone_release v0.1.0
-      [[ -x "$DESTINATION/scripts/install.sh" ]]
-    ' _ "$BOOTSTRAP" "$destination" >/dev/null 2>&1 && status=0 || status=$?
-    [[ $status -eq 0 ]] && pass 'release checkout flow creates expected installer layout' || fail 'release checkout flow creates expected installer layout'
+start_mock() {
+    local number
+    mkdir -p "$TMP/files" "$TMP/logs"
+    for number in 1.9.0 1.10.0; do make_archive "$TMP/files/atrium-code-$number.tar.gz" "atrium-code-$number"; done
+    make_archive "$TMP/files/atrium-code-1.2.0.tar.gz" atrium-code-1.2.0
+    printf '%064d  atrium-code-1.2.0.tar.gz\n' 0 > "$TMP/files/atrium-code-1.2.0.tar.gz.sha256"
+    # A file whose contents are a different version than its name.
+    make_archive "$TMP/files/atrium-code-1.3.0.tar.gz" atrium-code-1.9.0
+    python3 "$ROOT/tests/mock_keygen.py" "$TMP/port" "$TMP/files" "$TMP/logs" >"$TMP/mock.out" 2>&1 &
+    MOCK_PID=$!
+    for _ in {1..100}; do [[ -s "$TMP/port" ]] && return; sleep 0.1; done
+    cat "$TMP/mock.out"; return 1
+}
 
-    destination="${TMP}/failed-checkout"
+# Writes the bootstrap with a local API address and without host changes. It is
+# otherwise unmodified, so it can be piped into Bash like the published one.
+make_test_bootstrap() {
+    {
+        sed '/^if \[\[ -z "${BASH_SOURCE/,$d' "$BOOTSTRAP"
+        printf 'KEYGEN_API=http://127.0.0.1:%s\n' "$(cat "$TMP/port")"
+        printf 'require_supported_host() { :; }\ninstall_base_tools() { :; }\n'
+        printf 'if [[ -z "${BASH_SOURCE[0]:-}" ]]; then main "$@"; fi\n'
+    } > "$TMP/piped.sh"
+}
+
+# Downloads without a terminal and checks that no temporary files remain.
+licensed_download() { # NAME KEY [ARGUMENTS...]
+    local name="$1" key="$2" status=0; shift 2
+    mkdir -p "$TMP/tmp-$name"
+    TMPDIR="$TMP/tmp-$name" XDG_CONFIG_HOME="$TMP/config-$name" ATRIUM_LICENSE_KEY="$key" setsid --wait bash -c '
+      source "$1"; shift
+      parse_arguments "$@"; select_licensed_release; download_release; extract_archive
+      BOOTSTRAP_SUCCESS=true
+    ' _ "$TMP/piped.sh" --destination "$TMP/out-$name" "$@" >"$TMP/$name.out" 2>&1 </dev/null || status=$?
+    [[ -z "$(ls -A "$TMP/tmp-$name")" ]] || { echo 'temporary files left' >> "$TMP/$name.out"; return 98; }
+    return "$status"
+}
+expect_licensed() { # DESCRIPTION NAME VERSION [ARGUMENTS...]
+    local description="$1" name="$2" version="$3"; shift 3
+    if licensed_download "$name" VALID-KEY "$@" && [[ "$(cat "$TMP/out-$name/VERSION")" == "$version" ]]; then
+        pass "$description"
+    else fail "$description"; cat "$TMP/$name.out"; fi
+}
+expect_refused() { # DESCRIPTION NAME KEY MESSAGE [ARGUMENTS...]
+    local description="$1" name="$2" key="$3" message="$4" status=0; shift 4
+    licensed_download "$name" "$key" "$@" || status=$?
+    if [[ $status -ne 0 && $status -ne 98 && ! -e "$TMP/out-$name" ]] && grep -Fq "$message" "$TMP/$name.out"; then
+        pass "$description"
+    else fail "$description"; cat "$TMP/$name.out"; fi
+}
+
+test_licensed_download() {
+    local saved="$TMP/config-latest/atrium-code/license-key"
+    expect_licensed 'newest stable version is chosen by number' latest 1.10.0
+    if [[ "$(cat "$saved")" == VALID-KEY && "$(stat -c %a "$saved")" == 600 && "$(stat -c %a "${saved%/*}")" == 700 ]]; then
+        pass 'accepted license key is saved with owner-only permissions'
+    else fail 'accepted license key is saved with owner-only permissions'; fi
+    expect_licensed 'specific version is installed' specific 1.9.0 --version v1.9.0
+
+    mkdir -p "$TMP/config-reuse/atrium-code"; cp "$saved" "$TMP/config-reuse/atrium-code/"
+    if licensed_download reuse '' && [[ -d "$TMP/out-reuse" ]]; then pass 'saved license key is reused'; else fail 'saved license key is reused'; cat "$TMP/reuse.out"; fi
+
+    expect_refused 'invalid license key rejected' invalid WRONG-KEY 'license key is not valid'
+    expect_refused 'malformed license key rejected' malformed $'caf\xc3\xa9' 'invalid characters'
+    if [[ -e "$TMP/config-invalid" ]]; then fail 'rejected license key is not saved'; else pass 'rejected license key is not saved'; fi
+    expect_refused 'suspended license explained as plain text' suspended SUSPENDED-KEY 'License is [31msuspended'
+    expect_refused 'missing license key without a terminal explained' missing '' 'Run the bootstrap from a terminal'
+    expect_refused 'unavailable version rejected' unavailable VALID-KEY 'not included in this license' --version v7.0.0
+    expect_refused 'draft release rejected' draft VALID-KEY 'not included in this license' --version v3.0.0
+    expect_refused 'download with a wrong checksum rejected' checksum VALID-KEY 'does not match its checksum' --version v1.2.0
+    expect_refused 'download containing another version rejected' renamed VALID-KEY 'contains v1.9.0 instead of v1.3.0' --version v1.3.0
+
+    mkdir -p "$TMP/config-link/atrium-code"; printf 'untouched\n' > "$TMP/target"
+    ln -s "$TMP/target" "$TMP/config-link/atrium-code/license-key"
+    expect_refused 'symbolic link for the saved key refused' link VALID-KEY 'symbolic link'
+    [[ "$(cat "$TMP/target")" == untouched ]] && pass 'symbolic link target not changed' || fail 'symbolic link target not changed'
+}
+
+# The published command: the script is piped into Bash and the customer answers
+# at the terminal. The first key is mistyped and the second contains a space.
+test_piped_installation() {
+    local status=0 command="cat '$TMP/piped.sh' | TMPDIR='$TMP/tmp-piped' bash -s -- --destination '$TMP/out-piped'"
+    mkdir -p "$TMP/tmp-piped" "$TMP/work"
+    mkdir -p "$TMP/work/atrium-code-1.10.0/scripts"
+    printf '1.10.0\n' > "$TMP/work/atrium-code-1.10.0/VERSION"
+    printf 'LICENSE-TEXT\n' > "$TMP/work/atrium-code-1.10.0/LICENSE"
+    cat > "$TMP/work/atrium-code-1.10.0/scripts/install.sh" <<'SH'
+#!/bin/bash
+[[ -z "$(env | grep -E '[V]ALID-KEY|ATRIUM_LICENSE_KEY')" ]] || { echo KEY-IN-ENVIRONMENT; exit 5; }
+read -r -p 'Application question: ' answer
+printf 'application received %s\n' "$answer"
+SH
+    tar -czf "$TMP/files/atrium-code-1.10.0.tar.gz" -C "$TMP/work" atrium-code-1.10.0
+    (cd "$TMP/files" && sha256sum atrium-code-1.10.0.tar.gz > atrium-code-1.10.0.tar.gz.sha256)
+    python3 "$ROOT/tests/terminal.py" "$command" 'Continue with' y 'license key (hidden' MISTYPED-KEY \
+        'license key (hidden' ' VALID-KEY ' 'Display the license' y 'Do you accept' y 'now?' y \
+        'Application question:' hello >"$TMP/piped.out" 2>&1 || status=$?
+    if [[ $status -eq 0 ]] && grep -q 'application received hello' "$TMP/piped.out" && grep -q LICENSE-TEXT "$TMP/piped.out" &&
+       [[ "$(cat "$XDG_CONFIG_HOME/atrium-code/license-key")" == VALID-KEY && -z "$(ls -A "$TMP/tmp-piped")" ]]; then
+        pass 'piped command asks for the key again after a mistake and completes'
+    else fail 'piped command asks for the key again after a mistake and completes'; cat "$TMP/piped.out"; fi
+}
+
+test_key_is_never_exposed() {
+    if grep -RE 'VALID-KEY|MISTYPED-KEY|SUSPENDED-KEY|WRONG-KEY' "$TMP"/*.out "$TMP"/out-*; then
+        fail 'license key absent from output and installation directory'
+    else pass 'license key absent from output and installation directory'; fi
+    if [[ -e "$TMP/logs/storage-used" && ! -e "$TMP/logs/credential-leaked" ]]; then
+        pass 'license key not sent to the file host'
+    else fail 'license key not sent to the file host'; fi
+    if grep -Eq '(prod|admin|user)-[0-9a-f]{16}|github_pat_|ghp_' "$BOOTSTRAP"; then fail 'no secret token embedded'; else pass 'no secret token embedded'; fi
+}
+
+test_cleanup() {
+    local destination status=0
+    destination="${TMP}/incomplete-files"
     mkdir -p "$destination"
     status=0
-    bash -c 'source "$1"; DESTINATION="$2"; CLONE_CREATED=true; BOOTSTRAP_SUCCESS=false; cleanup' _ "$BOOTSTRAP" "$destination" >/dev/null 2>&1 || status=$?
-    [[ ! -e "$destination" ]] && pass 'incomplete checkout cleanup removes only marked destination' || fail 'incomplete checkout cleanup removes only marked destination'
-}
+    bash -c 'source "$1"; DESTINATION="$2"; DESTINATION_CREATED=true; BOOTSTRAP_SUCCESS=false; cleanup' _ "$BOOTSTRAP" "$destination" >/dev/null 2>&1 || status=$?
+    [[ ! -e "$destination" ]] && pass 'incomplete installation cleanup removes only marked destination' || fail 'incomplete installation cleanup removes only marked destination'
 
-test_token_cleanup_and_private_boundary() {
-    grep -Fq 'unset GH_TOKEN' "$BOOTSTRAP" && pass 'GitHub token explicitly cleared before application installer' || fail 'GitHub token explicitly cleared before application installer'
-    grep -Fq 'GITHUB_CREDENTIAL_FILE' "$BOOTSTRAP" && pass 'verified token saved outside application checkout' || fail 'verified token saved outside application checkout'
-    if grep -Fq 'GH_TOKEN="ghp_' "$BOOTSTRAP" || grep -Fq 'GH_TOKEN="github_pat_' "$BOOTSTRAP"; then fail 'no maintainer token embedded'; else pass 'no maintainer token embedded'; fi
-    grep -Fq 'read -rsp "GitHub fine-grained token: " entered_token </dev/tty' "$BOOTSTRAP" && pass 'interactive token prompt reads from controlling terminal' || fail 'interactive token prompt reads from controlling terminal'
+    destination="${TMP}/failed-application-install"
+    mkdir -p "$destination/data/config" "$destination/data/secrets" "$destination/scripts"
+    printf 'ATRIUM_DEPLOYMENT_MODE=public\n' > "$destination/data/config/runtime.env"
+    printf 'persistent-secret\n' > "$destination/data/secrets/code_server_password"
+    printf '#!/usr/bin/env bash\n' > "$destination/scripts/diagnostics.sh"
+    status=0
+    bash -c 'source "$1"; DESTINATION="$2"; DESTINATION_CREATED=true; APPLICATION_INSTALL_STARTED=true; BOOTSTRAP_SUCCESS=false; cleanup' _ "$BOOTSTRAP" "$destination" >/dev/null 2>&1 || status=$?
+    [[ $status -eq 0 && -f "$destination/data/config/runtime.env" && -f "$destination/data/secrets/code_server_password" && -f "$destination/scripts/diagnostics.sh" ]] &&
+        pass 'failed application installation preserves application, runtime configuration, and secrets for recovery' ||
+        fail 'failed application installation preserves application, runtime configuration, and secrets for recovery'
 }
 
 test_existing_destination() {
@@ -185,11 +250,15 @@ test_existing_destination() {
 
 test_syntax
 test_help_and_arguments
-test_authentication_and_repo_access
-test_release_selection
-test_docker_detection
-test_clone_and_cleanup
-test_token_cleanup_and_private_boundary
+test_no_host_docker_changes
+test_archive_install
+test_customer_flow
+start_mock
+make_test_bootstrap
+test_licensed_download
+test_piped_installation
+test_key_is_never_exposed
+test_cleanup
 test_existing_destination
 
 printf '\nResults: %d passed, %d failed\n' "$PASS" "$FAIL"
