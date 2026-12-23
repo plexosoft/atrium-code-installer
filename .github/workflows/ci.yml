@@ -18,7 +18,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Validate Bash syntax
-        run: bash -n bootstrap.sh tests/test-bootstrap.sh
+        run: bash -n bootstrap.sh && bash -n tests/test-bootstrap.sh
 
       - name: Run bootstrap tests
         run: bash tests/test-bootstrap.sh
